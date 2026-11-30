@@ -470,6 +470,9 @@ fn build_qt_ui() {
             // multimedia-dependent.
             v.push(QmlFile::from("qml/VideoRegion.qml"));
             v.push(QmlFile::from("qml/VideoPopoutWindow.qml"));
+            // Plays local video and audio attachments; MainWindow falls back
+            // to FilePreviewPanel or the system app without it.
+            v.push(QmlFile::from("qml/MediaPreviewPanel.qml"));
         }
         v
     };
@@ -487,11 +490,13 @@ fn build_qt_ui() {
     .qt_module("Svg");
 
     // Multimedia supplies QVideoSink / QVideoFrame and the QtMultimedia QML
-    // module behind `VideoOutput`. Only the base module is linked: the video
-    // path pushes pre-decoded frames into a sink, so QMediaPlayer / QCamera and
-    // the FFmpeg media backend plugin are never exercised. MultimediaQuick is
-    // deliberately absent — it ships no public headers and its QML plugin is
-    // resolved at runtime.
+    // module behind `VideoOutput`. Only the base module is linked: the call
+    // video path pushes pre-decoded frames into a sink and never uses QCamera.
+    // The QML `MediaPlayer` in MediaPreviewPanel.qml plays local attachments
+    // through the FFmpeg media backend plugin, which the deploy step copies
+    // into `multimedia/`; without it the panel shows its can't-play state.
+    // MultimediaQuick is deliberately absent — it ships no public headers and
+    // its QML plugin is resolved at runtime.
     //
     // Linked **only when present**. Qt Multimedia is a separate component of
     // the Qt installation, and unconditionally requesting it makes the whole

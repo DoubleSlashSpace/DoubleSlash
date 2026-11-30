@@ -26,3 +26,4 @@ HostSupernodeWizard 1.0 HostSupernodeWizard.qml
 SettingsSectionHeader 1.0 SettingsSectionHeader.qml
 SquareCheckBox 1.0 SquareCheckBox.qml
 StyledButtonBox 1.0 StyledButtonBox.qml
+MediaPreviewPanel 1.0 MediaPreviewPanel.qml

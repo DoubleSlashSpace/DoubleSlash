@@ -19,7 +19,7 @@ try {
                              "SquareSlider", "SquareSwitch", "IconButton",
                              "SquareBusyIndicator", "SettingsCard", "SettingSwitch",
                              "SupernodeAdminCard", "HostSupernodeWizard", "SettingsSectionHeader",
-                             "SquareCheckBox", "StyledButtonBox")) {
+                             "SquareCheckBox", "StyledButtonBox", "MediaPreviewPanel")) {
         Copy-Item (Join-Path $clientRoot "qml/$component.qml") $moduleRoot
     }
     $env:QT_QUICK_CONTROLS_STYLE = "Material"

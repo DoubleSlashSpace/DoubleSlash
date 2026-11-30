@@ -71,10 +71,16 @@ Item {
         && root.mine
         && !root.fromOtherDevice
         && root.attachmentPath !== ""
+    /// The same for a video: the play card opens the local file while the
+    /// room offer is still open, and a room offer stays open.
+    readonly property bool ownSentVideo: root.kind === "video"
+        && root.mine
+        && !root.fromOtherDevice
+        && root.attachmentPath !== ""
     /// The sender's last progress report is the whole file. Room sends do not
     /// get a separate "done" after that, and the picture should not stay
     /// covered by the transfer card.
-    readonly property bool outboundFinished: root.ownSentImage
+    readonly property bool outboundFinished: (root.ownSentImage || root.ownSentVideo)
         && root.xferState === "active"
         && root.xferProgress >= 1
     readonly property bool mediaPreviewReady: (root.kind === "image" || root.kind === "video")
@@ -502,10 +508,13 @@ Item {
                     }
                 }
 
-                // Inline video card — open full preview on click.
+                // Inline video card — open full preview on click. A video this
+                // device sent is already on disk, so it shows above the
+                // transfer card while the offer is open, like a sent picture.
                 Rectangle {
                     id: videoEmbed
-                    visible: root.kind === "video" && root.mediaPreviewReady
+                    visible: root.kind === "video"
+                             && (root.mediaPreviewReady || root.ownSentVideo)
                     width: parent.width
                     height: visible ? 140 : 0
                     radius: Theme.radiusSm

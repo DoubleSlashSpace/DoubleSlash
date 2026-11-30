@@ -63,34 +63,54 @@ ApplicationWindow {
         Theme.timeFormat = Theme.normalizeTimeFormat(id)
     }
 
+    /// Video and audio that MediaPreviewPanel plays through Qt Multimedia.
+    /// The WebEngine panel cannot: it has no H.264 or AAC, and Chromium
+    /// refuses a file:// source from an injected page.
+    function isPlayableMedia(path) {
+        return /\.(mp4|m4v|mov|mkv|webm|ogv|avi|mp3|m4a|aac|wav|flac|ogg|oga|opus)$/i
+            .test("" + path)
+    }
+
     function showFilePreview(path) {
         if (!path || path === "") return
-        // FilePreviewPanel requires the webengine feature. Fall back to the
-        // system app when the panel module is not linked into this build.
         function openInSystem() {
             var n = ("" + path).replace(/\\/g, "/")
             if (n.charAt(0) !== "/") n = "/" + n
             Qt.openUrlExternally("file://" + n)
         }
-        if (filePreviewLoader.item) {
+        // Candidate panels, best first. MediaPreviewPanel needs Qt Multimedia
+        // and FilePreviewPanel the webengine feature; a build without one has
+        // no such file in the qrc, and the next candidate is tried. When none
+        // loads, the system app opens the file.
+        var sources = []
+        if (root.isPlayableMedia(path))
+            sources.push("qrc:/qt/qml/DoubleSlash/Client/qml/MediaPreviewPanel.qml")
+        sources.push(Qt.resolvedUrl("FilePreviewPanel.qml"))
+
+        if (filePreviewLoader.item
+                && ("" + filePreviewLoader.source) === ("" + sources[0])) {
             filePreviewLoader.item.filePath = path
             filePreviewLoader.open = true
             return
         }
-        filePreviewLoader.active = true
-        filePreviewLoader.setSource(Qt.resolvedUrl("FilePreviewPanel.qml"), {
-            "filePath": path
-        })
-        // setSource is async; check after a tick. On failure, open externally.
-        Qt.callLater(function() {
-            if (filePreviewLoader.status === Loader.Ready && filePreviewLoader.item) {
-                filePreviewLoader.open = true
-            } else {
+        function tryLoad(i) {
+            if (i >= sources.length) {
                 filePreviewLoader.active = false
                 filePreviewLoader.source = ""
                 openInSystem()
+                return
             }
-        })
+            filePreviewLoader.active = true
+            filePreviewLoader.setSource(sources[i], { "filePath": path })
+            // setSource may complete after this returns; check after a tick.
+            Qt.callLater(function() {
+                if (filePreviewLoader.status === Loader.Ready && filePreviewLoader.item)
+                    filePreviewLoader.open = true
+                else
+                    tryLoad(i + 1)
+            })
+        }
+        tryLoad(0)
     }
 
     function canonicalNodeId(nodeId) {

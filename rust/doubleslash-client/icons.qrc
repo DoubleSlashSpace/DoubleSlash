@@ -34,6 +34,7 @@
         <file alias="icons/trash.svg">qml/icons/trash.svg</file>
         <file alias="icons/save.svg">qml/icons/save.svg</file>
         <file alias="icons/play.svg">qml/icons/play.svg</file>
+        <file alias="icons/pause.svg">qml/icons/pause.svg</file>
         <file alias="icons/plus.svg">qml/icons/plus.svg</file>
         <file alias="icons/chevron.svg">qml/icons/chevron.svg</file>
         <file alias="icons/globe.svg">qml/icons/globe.svg</file>
