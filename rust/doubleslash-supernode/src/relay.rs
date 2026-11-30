@@ -2344,7 +2344,7 @@ mod tests {
         client_pub_bytes: &[u8],
         bind: SocketAddr,
     ) -> anyhow::Result<(Endpoint, SigningKey)> {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)?;
 
         let cn_hex = hex::encode(client_pub_bytes);
@@ -2447,7 +2447,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_cert_satisfies_the_client_identity_check() {
-        let server_key = SigningKey::generate(&mut rand::thread_rng());
+        let server_key = SigningKey::generate(&mut crate::identity::os_rng());
         let (server_config, _) = build_quinn_server_config(&server_key).unwrap();
         let server = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
 
@@ -2459,7 +2459,7 @@ mod tests {
         params.distinguished_name.push(
             rcgen::DnType::CommonName,
             hex::encode(
-                SigningKey::generate(&mut rand::thread_rng())
+                SigningKey::generate(&mut crate::identity::os_rng())
                     .verifying_key()
                     .as_bytes(),
             ),
@@ -2495,13 +2495,13 @@ mod tests {
     #[tokio::test]
     async fn p0_real_localhost_quic_relay_authenticated_connection_smoke() {
         // --- Server side (supernode identity) ---
-        let server_signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let server_signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let server_pub_bytes = server_signing_key.verifying_key().to_bytes();
         let server_id = crate::crypto::b64url_encode(&server_pub_bytes);
 
         let srv = QUICRelayServer::new(server_id.clone(), test_features())
             .with_signing_key(server_signing_key);
-        let client_signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let client_signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let client_pub_bytes = client_signing_key.verifying_key().to_bytes();
         let client_peer_id = crate::crypto::b64url_encode(&client_pub_bytes);
 
@@ -2607,7 +2607,7 @@ mod tests {
     async fn dual_stack_relay_authenticates_both_families_and_forwards_between_them(
     ) -> anyhow::Result<()> {
         use anyhow::Context;
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let id = crate::crypto::b64url_encode(&key.verifying_key().to_bytes());
         let server = QUICRelayServer::new(id, test_features()).with_signing_key(key);
         let port = server
@@ -2619,7 +2619,7 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
         ] {
-            let key = SigningKey::generate(&mut rand::thread_rng());
+            let key = SigningKey::generate(&mut crate::identity::os_rng());
             let public = key.verifying_key().to_bytes();
             let id = crate::crypto::b64url_encode(&public);
             server.allow_peer(&id);
@@ -2672,7 +2672,7 @@ mod tests {
         port: u16,
         _server_id: &str,
     ) -> (quinn::Connection, String, quinn::Endpoint) {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let pub_bytes = signing_key.verifying_key().to_bytes();
         let peer_id = crate::crypto::b64url_encode(&pub_bytes);
 
@@ -2702,7 +2702,7 @@ mod tests {
     #[tokio::test]
     async fn p0_two_real_peers_room_broadcast_over_quic() {
         // Server
-        let server_key = SigningKey::generate(&mut rand::thread_rng());
+        let server_key = SigningKey::generate(&mut crate::identity::os_rng());
         let server_pub = server_key.verifying_key().to_bytes();
         let server_id = crate::crypto::b64url_encode(&server_pub);
 
@@ -2712,7 +2712,7 @@ mod tests {
 
         // Peer A
         let (conn_a, peer_a, _ep_a) = {
-            let key = SigningKey::generate(&mut rand::thread_rng());
+            let key = SigningKey::generate(&mut crate::identity::os_rng());
             let pub_b = key.verifying_key().to_bytes();
             let pid = crate::crypto::b64url_encode(&pub_b);
             srv.allow_peer(&pid);
@@ -2773,7 +2773,7 @@ mod tests {
 
     #[tokio::test]
     async fn p0_unauthorized_peer_rejected() {
-        let server_key = SigningKey::generate(&mut rand::thread_rng());
+        let server_key = SigningKey::generate(&mut crate::identity::os_rng());
         let server_pub = server_key.verifying_key().to_bytes();
         let server_id = crate::crypto::b64url_encode(&server_pub);
 
@@ -2782,7 +2782,7 @@ mod tests {
         let port = srv.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
 
         // A peer that is NOT allowed
-        let bad_key = SigningKey::generate(&mut rand::thread_rng());
+        let bad_key = SigningKey::generate(&mut crate::identity::os_rng());
         let bad_pub = bad_key.verifying_key().to_bytes();
         let (bad_endpoint, _) = build_test_client_endpoint(&bad_pub).unwrap();
 
@@ -2820,7 +2820,7 @@ mod tests {
     #[tokio::test]
     async fn p0_room_leave_and_rejoin() {
         // Similar setup to the main smoke but focused on leave/rejoin lifecycle
-        let server_key = SigningKey::generate(&mut rand::thread_rng());
+        let server_key = SigningKey::generate(&mut crate::identity::os_rng());
         let server_pub = server_key.verifying_key().to_bytes();
         let server_id = crate::crypto::b64url_encode(&server_pub);
 
@@ -2828,7 +2828,7 @@ mod tests {
             QUICRelayServer::new(server_id.clone(), test_features()).with_signing_key(server_key);
         let port = srv.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
 
-        let client_key = SigningKey::generate(&mut rand::thread_rng());
+        let client_key = SigningKey::generate(&mut crate::identity::os_rng());
         let client_pub = client_key.verifying_key().to_bytes();
         let client_id = crate::crypto::b64url_encode(&client_pub);
         srv.allow_peer(&client_id);

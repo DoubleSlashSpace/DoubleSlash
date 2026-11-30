@@ -1564,7 +1564,7 @@ mod tests {
         use base64::engine::general_purpose::URL_SAFE;
         use base64::Engine as _;
         use ed25519_dalek::{Signer, SigningKey};
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let owner = URL_SAFE.encode(key.verifying_key().as_bytes());
         let cert = RoomCertificate::new(&owner, name, room_type, "owner", secret, 100)
             .signed(|b| key.sign(b).to_bytes().to_vec());
@@ -1643,7 +1643,7 @@ mod tests {
         use base64::engine::general_purpose::URL_SAFE;
         use base64::Engine as _;
         use ed25519_dalek::{Signer, SigningKey};
-        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let owner = URL_SAFE.encode(key.verifying_key().as_bytes());
         let sign = |c: RoomCertificate| c.signed(|b| key.sign(b).to_bytes().to_vec());
         let first = sign(RoomCertificate::new(

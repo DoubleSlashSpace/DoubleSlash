@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn test_ticket_create_verify() {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let verifying_key = signing_key.verifying_key();
         let peer_pub_id = b64url_encode(verifying_key.as_bytes());
 
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn test_ticket_expired() {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut crate::identity::os_rng());
         let mut ticket = RelayTicket::create("test", "127.0.0.1", 3478, &signing_key);
         ticket.expires_at = 0.0; // Force expired
         assert!(ticket.is_expired());
@@ -131,15 +131,15 @@ mod tests {
 
     #[test]
     fn verify_returns_false_for_wrong_key() {
-        let key1 = SigningKey::generate(&mut rand::thread_rng());
-        let key2 = SigningKey::generate(&mut rand::thread_rng());
+        let key1 = SigningKey::generate(&mut crate::identity::os_rng());
+        let key2 = SigningKey::generate(&mut crate::identity::os_rng());
         let ticket = RelayTicket::create("peer", "127.0.0.1", 3478, &key1);
         assert!(!ticket.verify(&key2.verifying_key()));
     }
 
     #[test]
     fn verify_returns_false_for_short_signature() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let mut ticket = RelayTicket::create("peer", "127.0.0.1", 3478, &key);
         ticket.signature = vec![0u8; 32]; // too short
         assert!(!ticket.verify(&key.verifying_key()));
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn verify_returns_false_for_tampered_field() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let verifying = key.verifying_key();
         let mut ticket = RelayTicket::create("peer", "relay.example.com", 3478, &key);
         ticket.relay_port = 9999; // tamper after signing
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn canonical_bytes_contains_all_fields() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let ticket = RelayTicket::create("mypeer", "relay.host", 1234, &key);
         let bytes = ticket.canonical_bytes();
         let s = std::str::from_utf8(&bytes).unwrap();
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn to_value_round_trips_fields() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let ticket = RelayTicket::create("peer-x", "relay.example.com", 3478, &key);
         let v = ticket.to_value();
         assert_eq!(v["peer_id"], "peer-x");
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn needs_renewal_when_close_to_expiry() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn does_not_need_renewal_when_fresh() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn not_expired_when_fresh() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let ticket = RelayTicket::create("peer", "host", 1234, &key);
         assert!(!ticket.is_expired());
     }
@@ -212,7 +212,7 @@ mod tests {
     /// performs on connect and then periodically).
     #[test]
     fn p0_smoke_relay_ticket_renewal_flow() {
-        let key = SigningKey::generate(&mut rand::thread_rng());
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let verifying = key.verifying_key();
         let peer = b64url_encode(verifying.as_bytes());
 

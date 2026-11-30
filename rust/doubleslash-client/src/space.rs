@@ -475,7 +475,6 @@ mod tests {
     use super::*;
     use crate::crypto::{b64url_encode, ed25519_sign};
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn node(parent: &str, owner: &str, name: &str, kind: &str) -> SpaceNode {
         SpaceNode {
@@ -539,7 +538,7 @@ mod tests {
 
     #[test]
     fn space_grant_signs_and_verifies() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let space = Space::new_server(&owner, "srv");
         let grant = space.grant("room-1", "grantee-pub", 0, |b| {
@@ -550,7 +549,7 @@ mod tests {
         assert_eq!(grant.grantee_pub, "grantee-pub");
 
         // Signed by a different owner → fails against the claimed owner.
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut crate::crypto::os_rng());
         let bad = space.grant("room-1", "grantee-pub", 0, |b| {
             ed25519_sign(&attacker.to_bytes(), b).unwrap()
         });
@@ -604,7 +603,7 @@ mod tests {
 
     #[test]
     fn inclusion_proof_verifies_for_every_node() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
 
         let mut space = Space::new_server(&owner, "srv");
@@ -625,7 +624,7 @@ mod tests {
 
     #[test]
     fn tampered_proof_and_root_are_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let mut space = Space::new_server(&owner, "srv");
         for name in ["General", "Random", "Voice"] {
@@ -655,8 +654,8 @@ mod tests {
 
     #[test]
     fn signed_root_rejects_foreign_signer() {
-        let key = SigningKey::generate(&mut OsRng);
-        let attacker = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
+        let attacker = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let space = Space::new_server(&owner, "srv");
         // Signed by the attacker but claiming the owner as signer → fails.
@@ -669,7 +668,7 @@ mod tests {
 
     #[test]
     fn over_deep_proof_is_rejected() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let space = Space::new_server(&owner, "srv");
         let root = space.signed_root(1, |b| ed25519_sign(&key.to_bytes(), b).unwrap());

@@ -1655,12 +1655,11 @@ mod tests {
     fn spaces_round_trip_and_adopt_room() {
         use crate::crypto::ed25519_sign;
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let dir = tempdir().unwrap();
         let id = make_identity();
         let path = dir.path().join(ROOM_STORE_FILE);
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = crate::crypto::b64url_encode(key.verifying_key().as_bytes());
 
         let root = {
@@ -1705,12 +1704,11 @@ mod tests {
     fn adopt_nested_sub_room_parents_to_room() {
         use crate::crypto::ed25519_sign;
         use ed25519_dalek::SigningKey;
-        use rand::rngs::OsRng;
 
         let dir = tempdir().unwrap();
         let id = make_identity();
         let path = dir.path().join(ROOM_STORE_FILE);
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let owner = crate::crypto::b64url_encode(key.verifying_key().as_bytes());
         let sign = |b: &[u8]| ed25519_sign(&key.to_bytes(), b).unwrap();
 

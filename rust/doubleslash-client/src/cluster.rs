@@ -111,7 +111,6 @@ mod tests {
     use super::*;
     use crate::crypto::{b64url_encode, ed25519_sign};
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn member(id: &str) -> ClusterMember {
         ClusterMember {
@@ -142,7 +141,7 @@ mod tests {
 
     #[test]
     fn verifies_valid_descriptor() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let signer_id = b64url_encode(key.verifying_key().as_bytes());
         let desc = signed("c1", vec![member(&signer_id), member("PEER_B")], &key);
         assert!(desc.verify());
@@ -154,7 +153,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_expected_signer() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let signer_id = b64url_encode(key.verifying_key().as_bytes());
         let desc = signed("c1", vec![member(&signer_id)], &key);
         assert!(desc.verified_members("SOMEONE_ELSE").is_none());
@@ -162,7 +161,7 @@ mod tests {
 
     #[test]
     fn rejects_tampered_roster() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let signer_id = b64url_encode(key.verifying_key().as_bytes());
         let mut desc = signed("c1", vec![member(&signer_id)], &key);
         desc.members.push(member("INJECTED"));
@@ -187,7 +186,7 @@ mod tests {
 
     #[test]
     fn order_independent_verification() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::crypto::os_rng());
         let signer_id = b64url_encode(key.verifying_key().as_bytes());
         let mut desc = signed(
             "c1",

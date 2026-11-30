@@ -178,8 +178,13 @@ pub struct EphemeralKeyPair {
     pub public: PublicKey,
 }
 
+/// OS entropy for dalek 3. `SysRng` is fallible; `UnwrapErr` panics if it fails.
+pub(crate) fn os_rng() -> ed25519_dalek::rand_core::UnwrapErr<getrandom::SysRng> {
+    ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng)
+}
+
 pub fn generate_ephemeral_keypair() -> EphemeralKeyPair {
-    let secret = StaticSecret::random_from_rng(OsRng);
+    let secret = StaticSecret::random_from_rng(&mut os_rng());
     let public = PublicKey::from(&secret);
     EphemeralKeyPair { secret, public }
 }
@@ -548,9 +553,9 @@ mod tests {
     #[test]
     fn pairwise_relay_key_is_symmetric_and_pair_bound() {
         use ed25519_dalek::SigningKey;
-        let a = SigningKey::generate(&mut OsRng);
-        let b = SigningKey::generate(&mut OsRng);
-        let c = SigningKey::generate(&mut OsRng);
+        let a = SigningKey::generate(&mut os_rng());
+        let b = SigningKey::generate(&mut os_rng());
+        let c = SigningKey::generate(&mut os_rng());
         let a_pub = URL_SAFE.encode(a.verifying_key().as_bytes());
         let b_pub = URL_SAFE.encode(b.verifying_key().as_bytes());
         let c_pub = URL_SAFE.encode(c.verifying_key().as_bytes());
@@ -569,7 +574,7 @@ mod tests {
     #[test]
     fn ed25519_sign_verify() {
         use ed25519_dalek::SigningKey;
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut os_rng());
         let seed = key.to_bytes();
         let data = b"test payload";
         let sig = ed25519_sign(&seed, data).unwrap();

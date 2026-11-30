@@ -12,7 +12,6 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -244,7 +243,7 @@ pub struct DeviceKey {
 impl DeviceKey {
     pub fn generate() -> Self {
         Self {
-            signing: SigningKey::generate(&mut OsRng),
+            signing: SigningKey::generate(&mut crate::crypto::os_rng()),
         }
     }
 

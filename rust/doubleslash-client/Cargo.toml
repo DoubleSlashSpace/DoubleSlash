@@ -32,8 +32,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rcgen = "0.13"
 
 # Crypto (mirrors what doubleslash-crypto uses internally)
-ed25519-dalek = { version = "2", features = ["rand_core", "pem", "serde"] }
-x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "pem", "serde"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = { version = "0.10", features = ["aes", "alloc"] }

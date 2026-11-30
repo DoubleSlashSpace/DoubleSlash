@@ -67,7 +67,7 @@ async fn received(connection: &quinn::Connection, index: u8, body: &[u8]) {
 
 #[tokio::test]
 async fn same_identity_devices_route_reconnect_and_disconnect_independently() {
-    let root = SigningKey::generate(&mut rand::thread_rng());
+    let root = SigningKey::generate(&mut crate::identity::os_rng());
     let public = root.verifying_key().to_bytes();
     let id = crate::crypto::b64url_encode(&public);
     let server = QUICRelayServer::new("test-server".into(), tests::test_features())
@@ -166,7 +166,7 @@ async fn same_identity_devices_route_reconnect_and_disconnect_independently() {
 
 #[tokio::test]
 async fn device_certificate_requires_root_possession_and_explicit_activation() {
-    let root = SigningKey::generate(&mut rand::thread_rng());
+    let root = SigningKey::generate(&mut crate::identity::os_rng());
     let public = root.verifying_key().to_bytes();
     let id = crate::crypto::b64url_encode(&public);
     let server = QUICRelayServer::new("test-server".into(), tests::test_features())
@@ -186,7 +186,7 @@ async fn device_certificate_requires_root_possession_and_explicit_activation() {
     assert_eq!(server.stats().peers_connected, 0);
     server.state.write().device_routing_ready = true;
     let (authorized, _) = connect(&valid, port).await;
-    let attacker = SigningKey::generate(&mut rand::thread_rng());
+    let attacker = SigningKey::generate(&mut crate::identity::os_rng());
     let spoof = client(&attacker, &public, DeviceId([1; 32]));
     let attempt = tokio::time::timeout(
         Duration::from_secs(3),

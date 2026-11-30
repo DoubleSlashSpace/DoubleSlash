@@ -5352,12 +5352,11 @@ mod space_admission_tests {
     use super::*;
     use crate::crypto::{b64url_encode, ed25519_sign};
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     /// Owner + a Space with one public and one private room, plus a fresh signed
     /// root. Returns (owner_pub, sign_closure-ready key, Space, root).
     fn fixture() -> (String, SigningKey, space::Space, space::SignedSpaceRoot) {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let mut sp = space::Space::new_server(&owner, "srv");
         for (name, ntype) in [("Public", "public"), ("Secret", "private")] {
@@ -5518,7 +5517,7 @@ mod space_admission_tests {
         ));
 
         // Grant signed by a non-owner → refused.
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut crate::identity::os_rng());
         let forged = sp.grant(&rid, peer, 0, |b| {
             ed25519_sign(&attacker.to_bytes(), b).unwrap()
         });
@@ -5658,7 +5657,7 @@ mod room_create_tests {
 
     #[test]
     fn any_member_recreates_a_room_from_its_certificate() {
-        let owner = SigningKey::generate(&mut rand::rngs::OsRng);
+        let owner = SigningKey::generate(&mut crate::identity::os_rng());
         let cert = signed(&owner, "Den", "private");
         let target = resolve_room_create(
             "member",

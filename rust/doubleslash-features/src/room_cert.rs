@@ -293,10 +293,9 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
 
     fn owner() -> (SigningKey, String) {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::os_rng());
         // Clients spell their id with padding.
         let id = URL_SAFE.encode(key.verifying_key().as_bytes());
         (key, id)

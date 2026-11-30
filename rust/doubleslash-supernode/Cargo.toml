@@ -25,8 +25,9 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 
 # Crypto
-ed25519-dalek = { version = "2", features = ["rand_core", "pem", "serde"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "3", features = ["rand_core", "pem", "serde"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 ring = "0.17"
 sha2 = "0.10"
 hkdf = "0.12"

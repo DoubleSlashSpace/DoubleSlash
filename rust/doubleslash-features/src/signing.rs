@@ -353,10 +353,9 @@ impl TrustedKeyStore {
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn gen_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        SigningKey::generate(&mut crate::os_rng())
     }
 
     fn minimal_manifest(_key: &SigningKey, cdylib_bytes: &[u8]) -> ModuleManifest {

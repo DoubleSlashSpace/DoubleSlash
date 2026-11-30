@@ -23,10 +23,15 @@ struct IdentityFile {
     private_key: String,
 }
 
+/// OS entropy for dalek 3. `SysRng` is fallible; `UnwrapErr` panics if it fails.
+pub(crate) fn os_rng() -> ed25519_dalek::rand_core::UnwrapErr<getrandom::SysRng> {
+    ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng)
+}
+
 impl Identity {
     /// Generate a fresh random identity.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let signing_key = SigningKey::generate(&mut os_rng());
         let verifying_key = signing_key.verifying_key();
         Self {
             signing_key,
@@ -129,7 +134,7 @@ impl Identity {
 
 /// Generate an X25519 ephemeral keypair for handshake ECDH.
 pub fn generate_x25519_keypair() -> (x25519_dalek::StaticSecret, x25519_dalek::PublicKey) {
-    let secret = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let secret = x25519_dalek::StaticSecret::random_from_rng(&mut os_rng());
     let public = x25519_dalek::PublicKey::from(&secret);
     (secret, public)
 }

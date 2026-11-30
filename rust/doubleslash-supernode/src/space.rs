@@ -449,7 +449,6 @@ mod tests {
     use super::*;
     use crate::crypto::{b64url_encode, ed25519_sign};
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     /// Fully-literal node set identical to the client's KAT.
     fn kat_nodes() -> Vec<SpaceNode> {
@@ -495,7 +494,7 @@ mod tests {
 
     #[test]
     fn owner_signed_root_and_proof_verify() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let mut space = Space::new_server(&owner, "srv");
         for name in ["General", "Random", "Voice"] {
@@ -529,14 +528,14 @@ mod tests {
 
     #[test]
     fn grant_signs_and_verifies() {
-        let key = SigningKey::generate(&mut OsRng);
+        let key = SigningKey::generate(&mut crate::identity::os_rng());
         let owner = b64url_encode(key.verifying_key().as_bytes());
         let space = Space::new_server(&owner, "srv");
         let grant = space.grant("room-1", "grantee", 0, |b| {
             ed25519_sign(&key.to_bytes(), b).unwrap()
         });
         assert!(grant.verify(&owner));
-        let attacker = SigningKey::generate(&mut OsRng);
+        let attacker = SigningKey::generate(&mut crate::identity::os_rng());
         let bad = space.grant("room-1", "grantee", 0, |b| {
             ed25519_sign(&attacker.to_bytes(), b).unwrap()
         });

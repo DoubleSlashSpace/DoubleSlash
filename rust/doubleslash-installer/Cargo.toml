@@ -36,7 +36,7 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 dirs = "6"
 open = "5"
 ureq = { version = "2", features = ["json"] }
-ed25519-dalek = { version = "2", features = [] }
+ed25519-dalek = { version = "3", features = [] }
 hex = "0.4"
 base64 = "0.22"
 pem = "3"

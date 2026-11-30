@@ -36,6 +36,13 @@ pub mod video_codec;
 pub mod web_app;
 pub mod wellknown;
 
+/// OS entropy for `ed25519-dalek` 3, which takes `rand_core` 0.10's infallible
+/// `CryptoRng`. `SysRng` is fallible; `UnwrapErr` panics if the OS RNG fails.
+#[cfg(test)]
+pub(crate) fn os_rng() -> ed25519_dalek::rand_core::UnwrapErr<getrandom::SysRng> {
+    ed25519_dalek::rand_core::UnwrapErr(getrandom::SysRng)
+}
+
 pub use brand::{
     find_app_url, first_env, looks_like_app_url, mint_invite_https, mint_uri, normalize_app_url,
     strip_scheme, uri_prefix, DEFAULT_PROFILE_DIR, ENV_HOME, ENV_KEY_DIR, INVITE_HTTPS_HOST,

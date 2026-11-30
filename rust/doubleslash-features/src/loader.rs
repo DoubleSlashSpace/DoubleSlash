@@ -400,10 +400,9 @@ mod tests {
         sign_manifest, ManifestCapability, ModuleManifest, TrustedKeyStore, MANIFEST_SCHEMA_VERSION,
     };
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn gen_key() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        SigningKey::generate(&mut crate::os_rng())
     }
 
     fn signed_manifest(key: &SigningKey) -> ModuleManifest {
