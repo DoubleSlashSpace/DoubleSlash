@@ -67,7 +67,9 @@ import com.doubleslash.client.VoiceRoom
 import com.doubleslash.client.statsForNode
 import com.doubleslash.client.cameraOn
 import com.doubleslash.client.inviteContacts
+import com.doubleslash.client.isVoiceOf
 import com.doubleslash.client.roomMembersUnion
+import com.doubleslash.client.rosterScope
 import com.doubleslash.client.roomSenderName
 import com.doubleslash.client.trustedPeer
 import com.doubleslash.client.isIdentityBlocked
@@ -393,7 +395,7 @@ internal fun canMoveNode(
 
 /** Voice members across a node's rooms, for its folded row. */
 internal fun nodeVoiceCount(rooms: List<Room>, voiceRosters: Map<String, List<String>>): Int =
-    rooms.sumOf { voiceRosters.roomMembersUnion(it.roomId).size }
+    rooms.sumOf { voiceRosters.roomMembersUnion(it).size }
 
 internal fun Room.listOrderKey(): String = "$supernodeId:$roomId"
 
@@ -439,9 +441,9 @@ internal fun roomPeerCount(
     voiceRosters: Map<String, List<String>>,
     textRosters: Map<String, List<String>>,
 ): Int {
-    val voice = voiceRosters.roomMembersUnion(room.roomId)
+    val voice = voiceRosters.roomMembersUnion(room)
     val inVoice = voice.map { it.videoKey() }.toSet()
-    val text = textRosters.roomMembersUnion(room.roomId).count { it.videoKey() !in inVoice }
+    val text = textRosters.roomMembersUnion(room).count { it.videoKey() !in inVoice }
     return voice.size + text
 }
 
@@ -679,11 +681,11 @@ internal fun buildRoomTree(
     val out = mutableListOf<TreeRow>()
     val seen = mutableSetOf<String>()
 
-    fun voiceOf(r: Room) = voiceRosters.roomMembersUnion(r.roomId)
+    fun voiceOf(r: Room) = voiceRosters.roomMembersUnion(r)
     /** Text-only people, or the voice roster when [inThisVoice] and that list is empty. */
     fun textOf(r: Room, voice: List<String>, inThisVoice: Boolean): Pair<List<String>, Boolean> {
         val inVoice = voice.map { it.videoKey() }.toSet()
-        val textOnly = textRosters.roomMembersUnion(r.roomId).filter { it.videoKey() !in inVoice }
+        val textOnly = textRosters.roomMembersUnion(r).filter { it.videoKey() !in inVoice }
         if (textOnly.isNotEmpty()) return textOnly to false
         if (inThisVoice && voice.isNotEmpty()) return voice to true
         return textOnly to false
@@ -1964,7 +1966,7 @@ private fun MoreRow(row: TreeRow.More, fold: TreeFold, actions: RoomTreeActions)
 internal fun AppState.voiceRoomEntry(): Room? {
     val v = voiceRoom ?: return null
     return rooms.firstOrNull { it.roomId == v.roomId && it.supernodeId == v.supernodeId }
-        ?: rooms.firstOrNull { it.roomId == v.roomId }
+        ?: rooms.firstOrNull { v.isVoiceOf(it) }
         ?: Room(roomId = v.roomId, roomName = v.roomName, supernodeId = v.supernodeId)
 }
 
@@ -2058,10 +2060,11 @@ internal fun ListToggle(rooms: Boolean, onSelect: (rooms: Boolean) -> Unit) {
 @Composable
 internal fun FloatingVideo(state: AppState, onOpen: () -> Unit, modifier: Modifier = Modifier) {
     val voice = state.voiceRoom ?: return
-    val onVoiceRoom = (state.screen as? com.doubleslash.client.Screen.RoomChat)?.room?.roomId == voice.roomId
+    val onVoiceRoom = (state.screen as? com.doubleslash.client.Screen.RoomChat)?.room
+        ?.let { voice.isVoiceOf(it) } == true
     if (onVoiceRoom) return
     val myKey = state.identity.publicId.videoKey()
-    val shown = state.roomVoiceRosters.roomMembersUnion(voice.roomId)
+    val shown = state.roomVoiceRosters.roomMembersUnion(voice.roomId, state.rosterScope(voice))
         .firstOrNull { it.videoKey() != myKey && state.watching(it) && state.cameraOn(it) } ?: return
     VideoTile(
         peerId = shown,

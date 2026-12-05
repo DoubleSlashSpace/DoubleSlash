@@ -744,6 +744,10 @@ pub fn dispatch(session: &Session, request: &str) -> Value {
                         // The Rooms list heads each node's rooms with that
                         // node's row. Routing still uses `supernode_id`.
                         object.insert("node_id".into(), json!(node_id));
+                        // Every id of that cluster: the nodes whose rosters
+                        // describe this room. Every node hosts `default`, so
+                        // a roster from an unrelated node is another room.
+                        object.insert("cluster".into(), json!(members));
                     }
                     value
                 })

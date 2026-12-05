@@ -373,36 +373,65 @@ internal fun AppState.watching(peerId: String): Boolean =
     watchedVideo.any { it.videoKey() == peerId.videoKey() }
 
 /**
- * Cluster-wide headcount for one room across every node that reported it.
+ * Whether a `"supernodeId:roomId"` roster key is [roomId] on a node in [scope].
  *
- * Keys are `"supernodeId:roomId"`; the supernode id is base64url and carries
- * no `':'`, so everything after the first one is the room id. A peer that is
- * multi-homed appears in two nodes' rosters, so this unions ids rather than
- * summing counts - summing would report two people where there is one.
+ * The supernode id is base64url and carries no `':'`, so everything after the
+ * first one is the room id. [scope] holds unpadded ids.
  */
-internal fun Map<String, List<String>>.roomHeadcount(roomId: String): Int =
-    entries.asSequence()
-        .filter { it.key.substringAfter(':', "") == roomId }
-        .flatMap { it.value.asSequence() }
-        .toSet()
-        .size
+private fun rosterKeyIn(key: String, roomId: String, scope: Set<String>): Boolean =
+    key.substringAfter(':', "") == roomId && key.substringBefore(':').trimEnd('=') in scope
 
 /**
- * Everyone one room's rosters list, across every node that reported one.
+ * Headcount for one room across the nodes of one cluster ([scope]).
+ *
+ * A peer that is multi-homed appears in two nodes' rosters, so this unions ids
+ * rather than summing counts - summing would report two people where there is
+ * one.
+ */
+internal fun Map<String, List<String>>.roomHeadcount(roomId: String, scope: Set<String>): Int =
+    roomMembersUnion(roomId, scope).size
+
+/**
+ * Everyone one room's rosters list, across the nodes of its cluster ([scope]).
  *
  * A cluster homes a room on several members and each node's roster names only
  * its own attachments, so reading the roster of the node *we* joined through
  * misses anyone attached elsewhere. For the voice strip that meant a peer
  * streaming via another member had no tile to draw into: "Watch video" took
- * effect and nothing appeared. Deduplicated across padding spellings, keeping
- * the first spelling seen, since that is what subscriptions are matched on.
+ * effect and nothing appeared. Nodes outside the cluster are left out: every
+ * supernode hosts `default`, and an unrelated node's public room listed its
+ * people under ours. Deduplicated across padding spellings, keeping the first
+ * spelling seen, since that is what subscriptions are matched on.
  */
-internal fun Map<String, List<String>>.roomMembersUnion(roomId: String): List<String> =
+internal fun Map<String, List<String>>.roomMembersUnion(roomId: String, scope: Set<String>): List<String> =
     entries.asSequence()
-        .filter { it.key.substringAfter(':', "") == roomId }
+        .filter { rosterKeyIn(it.key, roomId, scope) }
         .flatMap { it.value.asSequence() }
         .distinctBy { it.videoKey() }
         .toList()
+
+/** Everyone [room]'s rosters list, across its own cluster. */
+internal fun Map<String, List<String>>.roomMembersUnion(room: Room): List<String> =
+    roomMembersUnion(room.roomId, room.rosterScope)
+
+/**
+ * The nodes whose rosters describe [voice]'s room: the listed room's cluster,
+ * else the Rooms-list node that has its host as a member, else its host alone.
+ */
+internal fun AppState.rosterScope(voice: VoiceRoom): Set<String> {
+    val host = voice.supernodeId.trimEnd('=')
+    rooms.firstOrNull { it.roomId == voice.roomId && host in it.rosterScope }
+        ?.let { return it.rosterScope }
+    roomNodes.firstOrNull { node -> (node.members + node.nodeId).any { it.trimEnd('=') == host } }
+        ?.let { node ->
+            return (node.members + node.nodeId).map { it.trimEnd('=') }.filter { it.isNotEmpty() }.toSet() + host
+        }
+    return setOf(host)
+}
+
+/** Whether [voice] is [room]'s voice: the same room id on the same cluster. */
+internal fun VoiceRoom?.isVoiceOf(room: Room): Boolean =
+    this != null && roomId == room.roomId && supernodeId.trimEnd('=') in room.rosterScope
 
 /**
  * Key for one node's roster of [roomId].
@@ -2649,7 +2678,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val voice = s.voiceRoom ?: return
         // Every node's roster for this room: a cluster homes one room on
         // several members, and each knows only its own attachments.
-        val present = s.roomVoiceRosters.roomMembersUnion(voice.roomId)
+        val present = s.roomVoiceRosters.roomMembersUnion(voice.roomId, s.rosterScope(voice))
             .map { it.videoKey() }
             .toSet()
         val callPeer = s.call?.peerId

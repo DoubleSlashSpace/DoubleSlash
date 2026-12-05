@@ -127,9 +127,26 @@ data class Room(
      * Grouping only; joins and invites still use [supernodeId].
      */
     @SerialName("node_id") val nodeId: String = "",
+    /**
+     * Every id of the cluster this room is listed under, as `room.list` groups
+     * them. Empty before the core knows any supernode.
+     */
+    val cluster: List<String> = emptyList(),
 ) {
     /** A stable key for list rendering: room ids repeat across supernodes. */
     val key: String get() = "$supernodeId/$roomId"
+
+    /**
+     * The nodes, padding stripped, whose rosters describe this room: its
+     * cluster, and always its host and row. Every supernode hosts the built-in
+     * `default` room under that id, so a roster from an unrelated node is a
+     * different room and must not be counted here.
+     */
+    val rosterScope: Set<String>
+        get() = (cluster + supernodeId + nodeId)
+            .map { it.trimEnd('=') }
+            .filter { it.isNotEmpty() }
+            .toSet()
 
     /** The row that heads it, falling back to its host when the core sent none. */
     val listNodeId: String get() = nodeId.ifBlank { supernodeId }

@@ -109,7 +109,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.doubleslash.client.AppViewModel
 import com.doubleslash.client.roomHeadcount
+import com.doubleslash.client.isVoiceOf
 import com.doubleslash.client.roomMembersUnion
+import com.doubleslash.client.rosterScope
 import com.doubleslash.client.statsForRoom
 import com.doubleslash.client.supernodeStatusLine
 import com.doubleslash.client.ownStatusLabel
@@ -372,7 +374,8 @@ fun AppRoot(viewModel: AppViewModel) {
             state.voiceRoom?.let { voice ->
                 if (state.screen != Screen.Unlock && state.screen != Screen.Terms) {
                     val myKey = state.identity.publicId.videoKey()
-                    val unwatched = state.roomVoiceRosters.roomMembersUnion(voice.roomId)
+                    val unwatched = state.roomVoiceRosters
+                        .roomMembersUnion(voice.roomId, state.rosterScope(voice))
                         .filter { it.videoKey() != myKey && state.cameraOn(it) && !state.watching(it) }
                     VoiceDock(
                         roomName = voice.roomName.ifBlank { "Voice" },
@@ -383,7 +386,8 @@ fun AppRoot(viewModel: AppViewModel) {
                         videoActive = state.videoActive,
                         unwatchedStreamers = unwatched.map { state.peers.roomSenderName(it, "") },
                         onOpen = {
-                            val open = (state.screen as? Screen.RoomChat)?.room?.roomId == voice.roomId
+                            val open = (state.screen as? Screen.RoomChat)?.room
+                                ?.let { voice.isVoiceOf(it) } == true
                             if (!open) state.voiceRoomEntry()?.let(viewModel::openRoom)
                         },
                         onToggleMute = viewModel::toggleMute,
@@ -2033,17 +2037,17 @@ private fun RoomChatScreen(
     )
 
     Column(Modifier.fillMaxSize().imePadding()) {
-        val voiceHere = state.voiceRoom?.roomId == room.roomId
+        val voiceHere = state.voiceRoom.isVoiceOf(room)
         // The same two counts the room row shows. Voice is the roster union.
         // Text is everyone else in the room. While we are in this room's voice
         // and nobody is left text-only, the text count stays and lists the
         // voice roster so it can still be opened onto who is in the room.
-        val voiceIds = state.roomVoiceRosters.roomMembersUnion(room.roomId)
+        val voiceIds = state.roomVoiceRosters.roomMembersUnion(room)
         val voiceKeys = voiceIds.map { it.videoKey() }.toSet()
         val voiceCount = voiceIds.size
         val inThisVoice = state.voiceRoom?.roomId == room.roomId &&
             state.voiceRoom?.supernodeId == room.supernodeId
-        val textOnlyCount = state.roomTextRosters.roomMembersUnion(room.roomId)
+        val textOnlyCount = state.roomTextRosters.roomMembersUnion(room)
             .count { it.videoKey() !in voiceKeys }
         val textListsRoom = textOnlyCount == 0 && inThisVoice && voiceCount > 0
         val textCount = if (textListsRoom) voiceCount else textOnlyCount
@@ -2154,7 +2158,7 @@ private fun RoomChatScreen(
         // Elsewhere it floats (FloatingVideo), so it never quietly goes away.
         if (voiceHere) {
             val myKey = state.identity.publicId.videoKey()
-            val shown = state.roomVoiceRosters.roomMembersUnion(room.roomId)
+            val shown = state.roomVoiceRosters.roomMembersUnion(room)
                 .filter { it.videoKey() != myKey && state.watching(it) && state.cameraOn(it) }
             var fullScreen by remember { mutableStateOf<String?>(null) }
             if (shown.size == 1) {

@@ -110,6 +110,17 @@ Still open:
   member should now recover by itself on the first frame it cannot open, so a
   repeat shows up as a short gap plus a key request rather than lasting
   silence.
+- The built-in `default` room shares one key slot across unrelated nodes. Every
+  node hosts it under that literal id, and the desktop subscribes to its chat on
+  every connected node (`replay_saved_rooms_on_supernode_connect`). The
+  manager's membership union (`union_members_for_room`), keyer election, key
+  requests and `group_keys` are all keyed by room id alone. A client on two unrelated supernodes
+  therefore elects one keyer from both public rooms, can seal one room's key to
+  members of the other, and both rooms' keyers write the same epoch slot. The
+  sidebar rosters were scoped by cluster in 2026-12; the key state was not. A
+  fix needs a cluster-scoped key slot and room key messages that say which
+  cluster's room they mean. Test it with two profiles, each on a different
+  pair of unrelated nodes.
 
 **Testing note:** the public `default` room is a bad place to test room E2E. It
 carries members on clients you do not control, and a single un-upgraded

@@ -119,7 +119,7 @@ class MemberListTest {
             .withNodeRoster("nodeA", "room", emptyList())
         val text = emptyMap<String, List<String>>()
             .withNodeRoster("nodeA=", "room", listOf("TWU"))
-        assertEquals(emptyList<String>(), voice.roomMembersUnion("room"))
+        assertEquals(emptyList<String>(), voice.roomMembersUnion(room))
         val rows = buildRoomTree(
             rooms = listOf(room),
             voiceRosters = voice,
@@ -138,7 +138,7 @@ class MemberListTest {
             "nodeA=:room" to listOf("TWU="),
             "nodeB:room" to listOf("RnJpZW5k"),
         ).withNodeRoster("nodeA", "room", emptyList())
-        assertEquals(listOf("RnJpZW5k"), voice.roomMembersUnion("room"))
+        assertEquals(listOf("RnJpZW5k"), voice.roomMembersUnion("room", setOf("nodeA", "nodeB")))
     }
 
     @Test
@@ -151,8 +151,45 @@ class MemberListTest {
         )
         assertEquals(
             listOf("UGhvbmU=", "RnJpZW5k", "RGVza3RvcA"),
-            rosters.roomMembersUnion("room"),
+            rosters.roomMembersUnion(room.copy(cluster = listOf("nodeA=", "nodeB"))),
         )
+    }
+
+    @Test
+    fun `an unrelated node's public room is not this room`() {
+        // Every supernode hosts `default`. We are on two unrelated nodes and
+        // someone sits in voice on the other one only: our node's row must not
+        // list them, or joining it reaches nobody.
+        val ours = Room(roomId = "default", supernodeId = "vetNode=", nodeId = "vetNode=", cluster = listOf("vetNode="))
+        val theirs = Room(roomId = "default", supernodeId = "ubuA", nodeId = "ubuA", cluster = listOf("ubuA", "ubuB"))
+        val voice = mapOf(
+            "vetNode:default" to emptyList(),
+            "ubuB:default" to listOf("RnJpZW5k"),
+        )
+        assertEquals(emptyList<String>(), voice.roomMembersUnion(ours))
+        assertEquals(listOf("RnJpZW5k"), voice.roomMembersUnion(theirs))
+        val rows = buildRoomTree(
+            rooms = listOf(ours),
+            voiceRosters = voice,
+            textRosters = emptyMap(),
+            reading = ours,
+            voiceRoom = null,
+            fold = TreeFold(leaves = mapOf("${ours.key}:voice" to true)),
+        )
+        assertTrue(rows.none { it is TreeRow.Member })
+        assertEquals(0, rows.filterIsInstance<TreeRow.RoomNode>().single().voiceCount)
+    }
+
+    @Test
+    fun `voice in one cluster's public room is not voice in another's`() {
+        val ours = Room(roomId = "default", supernodeId = "vetNode", cluster = listOf("vetNode"))
+        val voice = VoiceRoom("ubuB", "default", "Public")
+        assertFalse(voice.isVoiceOf(ours))
+        assertTrue(voice.isVoiceOf(ours.copy(cluster = listOf("ubuA", "ubuB"), supernodeId = "ubuA")))
+        val listed = AppState(
+            rooms = listOf(ours, ours.copy(supernodeId = "ubuA", cluster = listOf("ubuA", "ubuB="))),
+        )
+        assertEquals(setOf("ubuA", "ubuB"), listed.rosterScope(voice))
     }
 
     @Test

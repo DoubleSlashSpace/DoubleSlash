@@ -7597,6 +7597,39 @@ fn same_cluster_scope(bridge: &AppBridgeRust, a: &str, b: &str) -> bool {
         || bridge.cluster_full_set(b).iter().any(|m| pub_id_eq(m, a))
 }
 
+/// Every member of `member`'s cluster, `member` included, with base64 padding
+/// stripped so roster keys match whichever spelling they were stored under.
+///
+/// Roster unions are scoped by this. Every supernode hosts the built-in
+/// `default` room under that literal id, so a union over the room id alone
+/// filed a peer in one cluster's public room under an unrelated node's row.
+fn cluster_scope(siblings: &ClusterSiblings, member: &str) -> HashSet<String> {
+    let me = member.trim_end_matches('=');
+    let mut scope = HashSet::new();
+    if me.is_empty() {
+        return scope;
+    }
+    scope.insert(me.to_owned());
+    for (key, sibs) in siblings {
+        let k = key.trim_end_matches('=');
+        if k == me || sibs.iter().any(|s| s.trim_end_matches('=') == me) {
+            scope.insert(k.to_owned());
+            scope.extend(sibs.iter().map(|s| s.trim_end_matches('=').to_owned()));
+        }
+    }
+    scope
+}
+
+/// Whether a `"{supernode_id}:{room_id}"` roster key names `room_id` on a node
+/// in `scope`. Supernode ids are base64url and room ids hex, so the first ':'
+/// is the only separator.
+fn roster_key_in_scope(key: &str, scope: &HashSet<String>, room_id: Option<&str>) -> bool {
+    let Some((node, rid)) = key.split_once(':') else {
+        return false;
+    };
+    room_id.is_none_or(|r| r == rid) && scope.contains(node.trim_end_matches('='))
+}
+
 /// Sidebar / room-store key for events from any cluster member: prefer the
 /// known-supernode identity (invite host), else the cluster representative.
 fn sidebar_supernode_id(bridge: &AppBridgeRust, event_supernode_id: &str) -> Option<String> {
@@ -7634,50 +7667,55 @@ fn room_file_node(bridge: &AppBridgeRust, delivering: &str) -> String {
     sidebar_supernode_id(bridge, delivering).unwrap_or_else(|| delivering.to_owned())
 }
 
-/// Cluster-wide chat-member count per room id, unioned across every node.
+/// Chat-member count per room id, unioned across the nodes of `member`'s
+/// cluster.
 ///
-/// Keys are `"{supernode_id}:{room_id}"` and neither half contains `':'`
-/// (base64url and hex), so matching the `":{room_id}"` suffix is exact.
-fn cluster_chat_counts(rust: &AppBridgeRust) -> std::collections::HashMap<String, usize> {
-    cluster_chat_counts_from(&rust.chat_roster_by_node)
+/// Scoped to one cluster: every node hosts the built-in `default` room under
+/// that id, and an unrelated node's public room is a different room.
+fn cluster_chat_counts(
+    rust: &AppBridgeRust,
+    member: &str,
+) -> std::collections::HashMap<String, usize> {
+    cluster_chat_counts_from(
+        &rust.chat_roster_by_node,
+        &cluster_scope(&rust.cluster_siblings, member),
+    )
 }
 
 /// The union itself, split out so it can be tested without a live bridge.
 fn cluster_chat_counts_from(
     rosters: &std::collections::HashMap<String, Vec<String>>,
+    scope: &HashSet<String>,
 ) -> std::collections::HashMap<String, usize> {
-    let mut per_room: std::collections::HashMap<String, HashSet<String>> =
-        std::collections::HashMap::new();
-    for (key, members) in rosters {
-        // Split once from the left: the supernode id is base64url and cannot
-        // contain ':', so everything after the first one is the room id.
-        let Some((_, room_id)) = key.split_once(':') else {
-            continue;
-        };
-        let entry = per_room.entry(room_id.to_owned()).or_default();
-        for m in members {
-            entry.insert(m.clone());
-        }
-    }
-    per_room
+    cluster_chat_rosters_from(rosters, scope)
         .into_iter()
         .map(|(room_id, members)| (room_id, members.len()))
         .collect()
 }
 
-/// Cluster-wide chat roster per room id: who is in each room's chat (voice
-/// members included), unioned across every node that reported one.
-fn cluster_chat_rosters(rust: &AppBridgeRust) -> std::collections::HashMap<String, Vec<String>> {
-    cluster_chat_rosters_from(&rust.chat_roster_by_node)
+/// Chat roster per room id across the nodes of `member`'s cluster: who is in
+/// each room's chat (voice members included).
+fn cluster_chat_rosters(
+    rust: &AppBridgeRust,
+    member: &str,
+) -> std::collections::HashMap<String, Vec<String>> {
+    cluster_chat_rosters_from(
+        &rust.chat_roster_by_node,
+        &cluster_scope(&rust.cluster_siblings, member),
+    )
 }
 
 /// The union, split out for tests. A member heard from two nodes appears once,
-/// and nodes are visited in key order so the list does not reshuffle between
-/// emissions.
+/// padded or not, and nodes are visited in key order so the list does not
+/// reshuffle between emissions. Nodes outside `scope` are skipped.
 fn cluster_chat_rosters_from(
     rosters: &std::collections::HashMap<String, Vec<String>>,
+    scope: &HashSet<String>,
 ) -> std::collections::HashMap<String, Vec<String>> {
-    let mut keys: Vec<&String> = rosters.keys().collect();
+    let mut keys: Vec<&String> = rosters
+        .keys()
+        .filter(|key| roster_key_in_scope(key, scope, None))
+        .collect();
     keys.sort();
     let mut per_room: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -7695,28 +7733,26 @@ fn cluster_chat_rosters_from(
     per_room
 }
 
-/// Voice participants of one room, unioned across every node that has reported
-/// a roster for it.
+/// Voice participants of one room, unioned across the nodes in `scope` (one
+/// cluster) that have reported a roster for it.
 ///
-/// `None` when no node has reported one, which is different from "reported,
-/// and it was empty": an absent roster must not clear the sidebar's last list,
-/// while an explicit empty list means nobody is in voice on the nodes we have
-/// heard from. Padded and unpadded spellings of one id count once.
+/// `None` when no such node has reported one, which is different from
+/// "reported, and it was empty": an absent roster must not clear the sidebar's
+/// last list, while an explicit empty list means nobody is in voice on the
+/// nodes we have heard from. Padded and unpadded spellings of one id count once.
 fn union_voice_ids(
     rosters: &std::collections::HashMap<String, Vec<String>>,
+    scope: &HashSet<String>,
     room_id: &str,
 ) -> Option<Vec<String>> {
-    let mut keys: Vec<&String> = rosters.keys().collect();
+    let mut keys: Vec<&String> = rosters
+        .keys()
+        .filter(|key| roster_key_in_scope(key, scope, Some(room_id)))
+        .collect();
     keys.sort();
     let mut found = false;
     let mut out: Vec<String> = Vec::new();
     for key in keys {
-        let Some((_, rid)) = key.split_once(':') else {
-            continue;
-        };
-        if rid != room_id {
-            continue;
-        }
         found = true;
         for id in &rosters[key] {
             if !out.iter().any(|existing| pub_id_eq(existing, id)) {
@@ -7747,6 +7783,7 @@ fn same_member_set(a: &[String], b: &[String]) -> bool {
 fn overlay_cluster_voice_ids(
     rooms: serde_json::Value,
     rosters: &std::collections::HashMap<String, Vec<String>>,
+    scope: &HashSet<String>,
     self_in_room: Option<(&str, &str)>,
 ) -> serde_json::Value {
     let Some(arr) = rooms.as_array() else {
@@ -7758,7 +7795,7 @@ fn overlay_cluster_voice_ids(
             let Some(room_id) = room.get("room_id").and_then(|v| v.as_str()) else {
                 return room.clone();
             };
-            let stored = union_voice_ids(rosters, room_id);
+            let stored = union_voice_ids(rosters, scope, room_id);
             let mut known = stored.is_some();
             let mut list = stored.unwrap_or_default();
             if let Some((active_room, me)) = self_in_room {
@@ -7787,13 +7824,15 @@ fn overlay_cluster_voice_ids(
     serde_json::Value::Array(out)
 }
 
-/// Who the voice leaf and the live rail should name for `room_id`.
+/// Who the voice leaf and the live rail should name for `room_id` on
+/// `supernode_id`'s cluster.
 ///
 /// The stored union, plus ourselves when this is the room we are in voice
 /// for and a snapshot has not listed us yet.
-fn displayed_voice_ids(bridge: &AppBridgeRust, room_id: &str) -> Vec<String> {
-    let mut ids = union_voice_ids(&bridge.room_voice_rosters, room_id).unwrap_or_default();
-    if is_active_voice_room(bridge, &bridge.voice_supernode_id, room_id) {
+fn displayed_voice_ids(bridge: &AppBridgeRust, supernode_id: &str, room_id: &str) -> Vec<String> {
+    let scope = cluster_scope(&bridge.cluster_siblings, supernode_id);
+    let mut ids = union_voice_ids(&bridge.room_voice_rosters, &scope, room_id).unwrap_or_default();
+    if is_active_voice_room(bridge, supernode_id, room_id) {
         let me = bridge.my_public_id.as_str();
         if !me.is_empty() && !ids.iter().any(|id| pub_id_eq(id, me)) {
             ids.insert(0, me.to_owned());
@@ -8034,14 +8073,18 @@ fn refresh_sidebar_members(bridge: &mut Pin<&mut ffi::AppBridge>) {
                 .map(|(sn, rid)| (sn.to_owned(), rid.to_owned()))
         })
         .collect();
-    // One patch per room: every node entry would otherwise resend only its own
-    // attachments, and the last of those would win on the shared sidebar row.
-    let mut seen_rooms = std::collections::HashSet::new();
+    // One patch per sidebar row: every node entry would otherwise resend only
+    // its own attachments, and the last of those would win on the shared row.
+    // A row is a cluster and a room, not a room alone: unrelated nodes each
+    // have their own built-in `default` room.
+    let mut seen_rows = std::collections::HashSet::new();
     for (supernode_id, room_id) in rooms {
-        if !seen_rooms.insert(room_id.clone()) {
+        let row = sidebar_supernode_id(bridge.rust(), &supernode_id)
+            .unwrap_or_else(|| supernode_id.clone());
+        if !seen_rows.insert((row.trim_end_matches('=').to_owned(), room_id.clone())) {
             continue;
         }
-        let ids = displayed_voice_ids(bridge.rust(), &room_id);
+        let ids = displayed_voice_ids(bridge.rust(), &supernode_id, &room_id);
         if let Some(patch) = room_voice_sidebar_patch(bridge.rust(), &supernode_id, &room_id, &ids)
         {
             bridge
@@ -8170,10 +8213,9 @@ fn seed_voice_participants_self(bridge: &mut Pin<&mut ffi::AppBridge>) {
     // back to just us. Until a snapshot arrives there is no union, and the
     // rail is us alone — the same optimistic seed as before.
     let room_id = bridge.rust().voice_room_id.clone();
-    let ids = if !room_id.is_empty()
-        && is_active_voice_room(bridge.rust(), &bridge.rust().voice_supernode_id, &room_id)
-    {
-        let ids = displayed_voice_ids(bridge.rust(), &room_id);
+    let voice_node = bridge.rust().voice_supernode_id.clone();
+    let ids = if !room_id.is_empty() && is_active_voice_room(bridge.rust(), &voice_node, &room_id) {
+        let ids = displayed_voice_ids(bridge.rust(), &voice_node, &room_id);
         if ids.is_empty() {
             vec![my_public_id]
         } else {
@@ -8272,7 +8314,7 @@ fn update_room_voice_count(
 /// Push the cluster voice union for `room_id` to the sidebar, and adopt it as
 /// the live rail when we are in that room's voice.
 fn publish_cluster_voice(bridge: &mut Pin<&mut ffi::AppBridge>, supernode_id: &str, room_id: &str) {
-    let ids = displayed_voice_ids(bridge.rust(), room_id);
+    let ids = displayed_voice_ids(bridge.rust(), supernode_id, room_id);
     if is_active_voice_room(bridge.rust(), supernode_id, room_id) {
         bridge.as_mut().rust_mut().room_participant_ids = ids.clone();
     }
@@ -8862,7 +8904,7 @@ fn room_voice_sidebar_patch(
             serde_json::Value::Array(vec![room]),
             Some(&peer_store),
             bridge.my_public_id.as_str(),
-            Some(&cluster_chat_counts(bridge)),
+            Some(&cluster_chat_counts(bridge, supernode_id)),
         );
         let labels = RoomMemberLabels {
             peer_store: Some(&peer_store),
@@ -8870,7 +8912,8 @@ fn room_voice_sidebar_patch(
             my_peer_id: &bridge.my_peer_id,
             my_public_id: &bridge.my_public_id,
         };
-        let rooms = annotate_room_members(rooms, &labels, &cluster_chat_rosters(bridge));
+        let rooms =
+            annotate_room_members(rooms, &labels, &cluster_chat_rosters(bridge, supernode_id));
         return Some(
             serde_json::json!({
                 "supernode_id": sidebar_sn,
@@ -8885,7 +8928,7 @@ fn room_voice_sidebar_patch(
         serde_json::Value::Array(vec![room]),
         None,
         bridge.my_public_id.as_str(),
-        Some(&cluster_chat_counts(bridge)),
+        Some(&cluster_chat_counts(bridge, supernode_id)),
     );
     let labels = RoomMemberLabels {
         peer_store: None,
@@ -8893,7 +8936,7 @@ fn room_voice_sidebar_patch(
         my_peer_id: &bridge.my_peer_id,
         my_public_id: &bridge.my_public_id,
     };
-    let rooms = annotate_room_members(rooms, &labels, &cluster_chat_rosters(bridge));
+    let rooms = annotate_room_members(rooms, &labels, &cluster_chat_rosters(bridge, supernode_id));
     Some(
         serde_json::json!({
             "supernode_id": sidebar_sn,
@@ -9779,6 +9822,9 @@ fn dispatch_event(
                     r.cluster_member_addrs.extend(relay_addrs);
                 }
                 fold_default_room_history(bridge.rust(), &key);
+                // Roster unions are scoped by cluster, so a roster that adds or
+                // drops a sibling changes what each room row should list.
+                refresh_sidebar_members(&mut bridge);
                 // Roster often arrives *after* SupernodeConnected for a cold
                 // sibling. Rematerialize only hosts not yet done this session
                 // (see rematerialized_hosts) so we don't re-CreateRoom forever.
@@ -10417,7 +10463,8 @@ fn dispatch_event(
                             false,
                         );
                     } else {
-                        let ids = displayed_voice_ids(bridge.rust(), room_id.as_str());
+                        let ids =
+                            displayed_voice_ids(bridge.rust(), canon.as_str(), room_id.as_str());
                         bridge.as_mut().rust_mut().room_participant_ids = ids;
                     }
 
@@ -10839,8 +10886,9 @@ fn dispatch_event(
                     && is_active_voice_room(bridge.rust(), &node_id, &voice_room);
                 // Snapshot before the borrows below; the union is cheap and the
                 // sidebar needs it for every room in this list.
-                let chat_counts = cluster_chat_counts(bridge.rust());
-                let chat_rosters = cluster_chat_rosters(bridge.rust());
+                let chat_counts = cluster_chat_counts(bridge.rust(), &node_id);
+                let chat_rosters = cluster_chat_rosters(bridge.rust(), &node_id);
+                let scope = cluster_scope(&bridge.rust().cluster_siblings, &node_id);
                 let handles = bridge.rust().room_display_handles.clone();
                 let inject = in_this_voice.then_some((voice_room.as_str(), my_pub.as_str()));
                 let rooms = if let (Some(rs), Some(ps)) = (
@@ -10863,6 +10911,7 @@ fn dispatch_event(
                     let filtered = overlay_cluster_voice_ids(
                         filtered,
                         &bridge.rust().room_voice_rosters,
+                        &scope,
                         inject,
                     );
                     let peer_store = ps.read();
@@ -10884,6 +10933,7 @@ fn dispatch_event(
                     let remote = overlay_cluster_voice_ids(
                         remote,
                         &bridge.rust().room_voice_rosters,
+                        &scope,
                         inject,
                     );
                     let rooms = enrich_room_voice_participants(
@@ -10913,7 +10963,7 @@ fn dispatch_event(
                 // A list that changed who is in voice has to repaint it too, or
                 // the leaf still shows whoever we seeded when we joined.
                 if in_this_voice {
-                    let ids = displayed_voice_ids(bridge.rust(), &voice_room);
+                    let ids = displayed_voice_ids(bridge.rust(), &node_id, &voice_room);
                     if !same_member_set(&bridge.rust().room_participant_ids, &ids) {
                         bridge.as_mut().rust_mut().room_participant_ids = ids.clone();
                         show_voice_rail(&mut bridge, &ids, true);
@@ -11777,9 +11827,17 @@ mod own_peer_row_tests {
 mod room_voice_count_tests {
     use super::{
         annotate_room_members, annotate_sidebar_hidden, cluster_chat_counts_from,
-        cluster_chat_rosters_from, drop_unstored_hidden_rooms, enrich_room_voice_participants,
-        overlay_cluster_voice_ids, repad_public_id, union_voice_ids, RoomMemberLabels,
+        cluster_chat_rosters_from, cluster_scope, drop_unstored_hidden_rooms,
+        enrich_room_voice_participants, overlay_cluster_voice_ids, repad_public_id,
+        union_voice_ids, ClusterSiblings, RoomMemberLabels,
     };
+    use std::collections::HashSet;
+
+    /// A scope naming exactly `nodes`, as `cluster_scope` returns for a cluster
+    /// of them.
+    fn scope(nodes: &[&str]) -> HashSet<String> {
+        nodes.iter().map(|n| (*n).to_owned()).collect()
+    }
 
     #[test]
     fn repad_restores_canonical_padding() {
@@ -11893,7 +11951,7 @@ mod room_voice_count_tests {
         let mut rosters = std::collections::HashMap::new();
         rosters.insert("nodeA:room1".to_owned(), vec!["desktop".to_owned()]);
         rosters.insert("nodeB:room1".to_owned(), vec!["phone".to_owned()]);
-        let counts = cluster_chat_counts_from(&rosters);
+        let counts = cluster_chat_counts_from(&rosters, &scope(&["nodeA", "nodeB"]));
         assert_eq!(counts.get("room1"), Some(&2));
     }
 
@@ -11904,7 +11962,10 @@ mod room_voice_count_tests {
         let mut rosters = std::collections::HashMap::new();
         rosters.insert("nodeA:room1".to_owned(), vec!["phone".to_owned()]);
         rosters.insert("nodeB:room1".to_owned(), vec!["phone".to_owned()]);
-        assert_eq!(cluster_chat_counts_from(&rosters).get("room1"), Some(&1));
+        assert_eq!(
+            cluster_chat_counts_from(&rosters, &scope(&["nodeA", "nodeB"])).get("room1"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -11915,7 +11976,7 @@ mod room_voice_count_tests {
             "nodeA:room2".to_owned(),
             vec!["a".to_owned(), "b".to_owned()],
         );
-        let counts = cluster_chat_counts_from(&rosters);
+        let counts = cluster_chat_counts_from(&rosters, &scope(&["nodeA"]));
         assert_eq!(counts.get("room1"), Some(&1));
         assert_eq!(counts.get("room2"), Some(&2));
     }
@@ -11967,7 +12028,7 @@ mod room_voice_count_tests {
         );
         rosters.insert("nodeB:room1".to_owned(), vec!["phone".to_owned()]);
         rosters.insert("nodeB:room2".to_owned(), vec!["other".to_owned()]);
-        let union = cluster_chat_rosters_from(&rosters);
+        let union = cluster_chat_rosters_from(&rosters, &scope(&["nodeA", "nodeB"]));
         assert_eq!(
             union["room1"],
             vec!["desktop".to_owned(), "phone".to_owned()]
@@ -12064,15 +12125,90 @@ mod room_voice_count_tests {
             vec!["desktop=".to_owned(), "phone".to_owned()],
         );
         rosters.insert("nodeB:room2".to_owned(), vec!["other".to_owned()]);
+        let cluster = scope(&["nodeA", "nodeB"]);
         assert_eq!(
-            union_voice_ids(&rosters, "room1"),
+            union_voice_ids(&rosters, &cluster, "room1"),
             Some(vec!["desktop".to_owned(), "phone".to_owned()])
         );
         assert_eq!(
-            union_voice_ids(&rosters, "room2"),
+            union_voice_ids(&rosters, &cluster, "room2"),
             Some(vec!["other".to_owned()])
         );
-        assert_eq!(union_voice_ids(&rosters, "missing"), None);
+        assert_eq!(union_voice_ids(&rosters, &cluster, "missing"), None);
+    }
+
+    /// Two unrelated supernodes, each hosting the built-in `default` room. We
+    /// are connected to both; someone is in voice on the second one only.
+    fn two_unrelated_default_rooms() -> std::collections::HashMap<String, Vec<String>> {
+        let mut rosters = std::collections::HashMap::new();
+        rosters.insert("vetNode=:default".to_owned(), Vec::new());
+        rosters.insert("ubuA:default".to_owned(), vec!["stranger".to_owned()]);
+        rosters.insert("ubuB:default".to_owned(), vec!["friend".to_owned()]);
+        rosters
+    }
+
+    fn ubuntu_cluster() -> ClusterSiblings {
+        let mut s = ClusterSiblings::new();
+        s.insert("ubuA".into(), vec!["ubuB".into()]);
+        s.insert("ubuB".into(), vec!["ubuA".into()]);
+        s
+    }
+
+    #[test]
+    fn cluster_scope_covers_siblings_and_padding_only() {
+        let s = ubuntu_cluster();
+        assert_eq!(cluster_scope(&s, "ubuB="), scope(&["ubuA", "ubuB"]));
+        // A standalone node is its own scope, whatever else we know about.
+        assert_eq!(cluster_scope(&s, "vetNode="), scope(&["vetNode"]));
+        assert!(cluster_scope(&s, "").is_empty());
+    }
+
+    #[test]
+    fn public_room_voice_stays_on_its_own_cluster() {
+        // The reported bug: a peer in one cluster's public room was listed,
+        // with a count of 2, under an unrelated node's public room. Joining
+        // there reached nobody, because they were never on that node.
+        let rosters = two_unrelated_default_rooms();
+        let s = ubuntu_cluster();
+        assert_eq!(
+            union_voice_ids(&rosters, &cluster_scope(&s, "vetNode"), "default"),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            union_voice_ids(&rosters, &cluster_scope(&s, "ubuA"), "default"),
+            Some(vec!["stranger".to_owned(), "friend".to_owned()])
+        );
+    }
+
+    #[test]
+    fn public_room_chat_stays_on_its_own_cluster() {
+        let rosters = two_unrelated_default_rooms();
+        let s = ubuntu_cluster();
+        let vet = cluster_chat_rosters_from(&rosters, &cluster_scope(&s, "vetNode"));
+        assert_eq!(vet.get("default"), Some(&Vec::new()));
+        let counts = cluster_chat_counts_from(&rosters, &cluster_scope(&s, "vetNode"));
+        assert_eq!(counts.get("default"), Some(&0));
+        let counts = cluster_chat_counts_from(&rosters, &cluster_scope(&s, "ubuB"));
+        assert_eq!(counts.get("default"), Some(&2));
+    }
+
+    #[test]
+    fn room_list_overlay_ignores_an_unrelated_nodes_public_room() {
+        let rosters = two_unrelated_default_rooms();
+        let snapshot = serde_json::json!([{
+            "room_id": "default",
+            "participant_ids": [],
+        }]);
+        let out = overlay_cluster_voice_ids(
+            snapshot,
+            &rosters,
+            &cluster_scope(&ubuntu_cluster(), "vetNode="),
+            None,
+        );
+        let ids = out.as_array().unwrap()[0]["participant_ids"]
+            .as_array()
+            .unwrap();
+        assert!(ids.is_empty());
     }
 
     #[test]
@@ -12090,7 +12226,12 @@ mod room_voice_count_tests {
             "participant_ids": [],
             "member_count": 0,
         }]);
-        let overlaid = overlay_cluster_voice_ids(snapshot, &rosters, Some(("room1", "desktop")));
+        let overlaid = overlay_cluster_voice_ids(
+            snapshot,
+            &rosters,
+            &scope(&["nodeA", "nodeB", "nodeC"]),
+            Some(("room1", "desktop")),
+        );
         let mut chat = std::collections::HashMap::new();
         chat.insert(
             "room1".to_owned(),
@@ -12122,7 +12263,12 @@ mod room_voice_count_tests {
     #[test]
     fn overlay_leaves_an_unreported_room_alone() {
         let rooms = serde_json::json!([{ "room_id": "room1", "member_count": 2 }]);
-        let out = overlay_cluster_voice_ids(rooms, &std::collections::HashMap::new(), None);
+        let out = overlay_cluster_voice_ids(
+            rooms,
+            &std::collections::HashMap::new(),
+            &scope(&["nodeA"]),
+            None,
+        );
         assert!(out.as_array().unwrap()[0].get("participant_ids").is_none());
     }
 
@@ -12134,7 +12280,12 @@ mod room_voice_count_tests {
         }]);
         let mut rosters = std::collections::HashMap::new();
         rosters.insert("nodeB:room1".to_owned(), Vec::new());
-        let out = overlay_cluster_voice_ids(rooms, &rosters, Some(("room1", "desktop")));
+        let out = overlay_cluster_voice_ids(
+            rooms,
+            &rosters,
+            &scope(&["nodeB"]),
+            Some(("room1", "desktop")),
+        );
         let ids = out.as_array().unwrap()[0]["participant_ids"]
             .as_array()
             .unwrap();

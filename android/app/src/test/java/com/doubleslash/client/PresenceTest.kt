@@ -71,7 +71,7 @@ class PresenceTest {
             "nodeA:room1" to listOf("desktop"),
             "nodeB:room1" to listOf("phone"),
         )
-        assertEquals(2, rosters.roomHeadcount("room1"))
+        assertEquals(2, rosters.roomHeadcount("room1", setOf("nodeA", "nodeB")))
     }
 
     @Test
@@ -82,7 +82,7 @@ class PresenceTest {
             "nodeA:room1" to listOf("phone"),
             "nodeB:room1" to listOf("phone"),
         )
-        assertEquals(1, rosters.roomHeadcount("room1"))
+        assertEquals(1, rosters.roomHeadcount("room1", setOf("nodeA", "nodeB")))
     }
 
     @Test
@@ -91,9 +91,18 @@ class PresenceTest {
             "nodeA:room1" to listOf("a"),
             "nodeA:room2" to listOf("a", "b"),
         )
-        assertEquals(1, rosters.roomHeadcount("room1"))
-        assertEquals(2, rosters.roomHeadcount("room2"))
-        assertEquals(0, rosters.roomHeadcount("room3"))
+        assertEquals(1, rosters.roomHeadcount("room1", setOf("nodeA", "nodeB")))
+        assertEquals(2, rosters.roomHeadcount("room2", setOf("nodeA")))
+        assertEquals(0, rosters.roomHeadcount("room3", setOf("nodeA")))
+    }
+
+    @Test
+    fun `headcounts do not bleed between unrelated nodes`() {
+        val rosters = mapOf(
+            "vetNode:default" to listOf("me"),
+            "ubuA:default" to listOf("stranger"),
+        )
+        assertEquals(1, rosters.roomHeadcount("default", setOf("vetNode")))
     }
 
     @Test
