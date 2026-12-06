@@ -16,6 +16,7 @@ use crate::protocol::{MessageType, SignalingMessage};
 
 use super::super::events::ConnectionEvent;
 use super::super::internal::PeerConnectionState;
+use super::room_scope::slot_label;
 use super::ConnectionManager;
 
 use super::{
@@ -599,10 +600,10 @@ impl ConnectionManager {
                 // A room group key sealed to us by the elected keyer. Outer
                 // EncryptedSignal already proved pairwise possession of
                 // msg.sender's identity; we additionally require that sender
-                // is the elected keyer for this room's membership snapshot
-                // (or can be, once we include them) and that the epoch is
-                // plausible — rejecting random room peers who would otherwise
-                // pin us on a hostile key and silence decrypt (DoS).
+                // is listed in this room's membership and is its elected
+                // keyer, and that the epoch is plausible — rejecting anyone
+                // else, who would otherwise pin us on a key of their choosing:
+                // silencing decrypt, or reading what we then send.
                 let room_id = msg
                     .payload
                     .get("room_id")
@@ -612,16 +613,23 @@ impl ConnectionManager {
                 let key_b64 = msg.payload.get("key").and_then(Value::as_str);
                 if let (false, Some(epoch), Some(key_b64)) = (room_id.is_empty(), epoch, key_b64) {
                     let epoch_u8 = epoch as u8;
-                    if !self.accept_group_key_from(
-                        &msg.sender,
-                        msg.source_device,
-                        room_id,
-                        epoch_u8,
-                    ) {
+                    // Which of our rooms this is: for the public room, the one
+                    // on the cluster the message names.
+                    let Some(slot) = self.slot_from_wire(room_id, &msg.payload, &msg.sender) else {
+                        warn!(
+                            "[group-key] rejecting key epoch {} for room {} from {} (not a copy of the room we are in)",
+                            epoch_u8,
+                            &room_id[..8.min(room_id.len())],
+                            &msg.sender[..8.min(msg.sender.len())]
+                        );
+                        return;
+                    };
+                    if !self.accept_group_key_from(&msg.sender, msg.source_device, &slot, epoch_u8)
+                    {
                         warn!(
                             "[group-key] rejecting key epoch {} for room {} from {} (not elected keyer or bad epoch)",
                             epoch_u8,
-                            &room_id[..8.min(room_id.len())],
+                            slot_label(&slot),
                             &msg.sender[..8.min(msg.sender.len())]
                         );
                         return;
@@ -630,18 +638,17 @@ impl ConnectionManager {
                         Ok(bytes) if bytes.len() == 32 => {
                             let mut key = [0u8; 32];
                             key.copy_from_slice(&bytes);
-                            self.group_keys.install(room_id, epoch_u8, key);
+                            self.group_keys.install(&slot, epoch_u8, key);
                             // Whatever we were asking for, we have it now.
-                            self.group_key_requests.remove(room_id);
+                            self.group_key_requests.remove(&slot);
                             info!(
                                 "[group-key] installed epoch {} for room {} from {}",
                                 epoch_u8,
-                                &room_id[..8.min(room_id.len())],
+                                slot_label(&slot),
                                 &msg.sender[..8.min(msg.sender.len())]
                             );
                             // Tell the keyer we have the material so they stop resealing.
-                            self.send_group_key_ack(room_id, epoch_u8, &msg.sender)
-                                .await;
+                            self.send_group_key_ack(&slot, epoch_u8, &msg.sender).await;
                         }
                         _ => warn!(
                             "[group-key] malformed key from {}",
@@ -679,7 +686,14 @@ impl ConnectionManager {
                 if room_id.is_empty() {
                     return;
                 }
-                self.serve_group_key_request(&room_id, &msg.sender).await;
+                let Some(slot) = self.slot_from_wire(&room_id, &msg.payload, &msg.sender) else {
+                    debug!(
+                        "[group-key] key request from {} for a public room we are not in",
+                        &msg.sender[..8.min(msg.sender.len())]
+                    );
+                    return;
+                };
+                self.serve_group_key_request(&slot, &msg.sender).await;
             }
             MessageType::SfuGroupKeyAck => {
                 // Keyer side: member confirmed install of `(room_id, epoch)`.
@@ -700,7 +714,11 @@ impl ConnectionManager {
                 if room_id.is_empty() {
                     return;
                 }
-                let key = (room_id.clone(), msg.sender.clone());
+                let Some(slot) = self.slot_from_wire(&room_id, &msg.payload, &msg.sender) else {
+                    return;
+                };
+                let room_id = slot_label(&slot).to_owned();
+                let key = (slot, msg.sender.clone());
                 match self.pending_group_key_acks.get(&key) {
                     Some(p) if p.epoch == epoch => {
                         self.pending_group_key_acks.remove(&key);
@@ -958,9 +976,15 @@ impl ConnectionManager {
                     );
                     return;
                 }
+                // The copy of the room the delivering node hosts.
+                let Some(slot) = self.inbound_key_slot(inbound_supernode_id.as_deref(), &room_id)
+                else {
+                    debug!("[room.chat.v1] public-room frame with no node to place it; dropping");
+                    return;
+                };
                 let plaintext = epoch_u8.and_then(|e| {
                     crate::group_key::open_chat_body(
-                        &self.group_keys,
+                        &self.slot_keys(&slot),
                         &room_id,
                         &msg.sender,
                         &message_id,
@@ -981,8 +1005,7 @@ impl ConnectionManager {
                         // is. Record it so a restarted keyer mints above that epoch
                         // rather than below it, and catch up now.
                         if let Some(e) = epoch_u8 {
-                            self.on_unopenable_room_frame(&room_id, &msg.sender, e)
-                                .await;
+                            self.on_unopenable_room_frame(&slot, &msg.sender, e).await;
                         }
                         return;
                     }
@@ -990,8 +1013,7 @@ impl ConnectionManager {
                 // A text-only member sends no audio; its chat is the only sign
                 // that it was left behind by a rotation.
                 if let Some(e) = epoch_u8 {
-                    self.reseal_to_lagging_member(&room_id, &msg.sender, e)
-                        .await;
+                    self.reseal_to_lagging_member(&slot, &msg.sender, e).await;
                 }
                 if !body.is_empty() {
                     // Enforce the room.chat.v1 per-sender inbound quota,
@@ -1034,7 +1056,8 @@ impl ConnectionManager {
                 self.handle_sfu_file_revoke(&msg).await;
             }
             MessageType::SfuFileChunk => {
-                self.handle_sfu_file_chunk(&msg).await;
+                self.handle_sfu_file_chunk(&msg, inbound_supernode_id.as_deref())
+                    .await;
             }
             MessageType::SfuFileComplete => {
                 self.handle_sfu_file_complete(&msg).await;
@@ -1104,8 +1127,13 @@ impl ConnectionManager {
                     .get("seq")
                     .and_then(Value::as_u64)
                     .unwrap_or(u64::MAX);
+                let Some(slot) = self.inbound_key_slot(inbound_supernode_id.as_deref(), room_id)
+                else {
+                    debug!("[room.audio.sfu] public-room frame with no node to place it; dropping");
+                    return;
+                };
                 let opus_data = match crate::group_key::open_voice_frame(
-                    &self.group_keys,
+                    &self.slot_keys(&slot),
                     room_id,
                     &msg.sender,
                     seq,
@@ -1136,7 +1164,7 @@ impl ConnectionManager {
                         // left behind by a rotation needs it just as much: it
                         // sends nothing the keyer could notice it by.
                         if let Some(e) = crate::group_key::media_frame_epoch(&raw) {
-                            self.on_unopenable_room_frame(room_id, &msg.sender, e).await;
+                            self.on_unopenable_room_frame(&slot, &msg.sender, e).await;
                         }
                         return;
                     }
@@ -1145,7 +1173,7 @@ impl ConnectionManager {
                 // rotated-out epochs, so a member left behind by a rotation stays
                 // audible to us while nobody keyed since can hear it.
                 if let Some(e) = crate::group_key::media_frame_epoch(&raw) {
-                    self.reseal_to_lagging_member(room_id, &msg.sender, e).await;
+                    self.reseal_to_lagging_member(&slot, &msg.sender, e).await;
                 }
                 if opus_data.is_empty() {
                     return;
@@ -1441,9 +1469,7 @@ impl ConnectionManager {
                     let room_key = room_scope_key(&supernode_id, &room_id);
                     self.room_group_members.remove(&room_key);
                     self.room_voice_members.remove(&room_key);
-                    self.group_keys.forget(&room_id);
-                    self.pending_group_key_acks
-                        .retain(|(r, _), _| r != &room_id);
+                    self.forget_room_keys(&supernode_id, &room_id);
                     self.send_room_join(&supernode_id, &room_id).await;
                     if self
                         .direct_fallback
@@ -2813,7 +2839,11 @@ impl ConnectionManager {
         });
     }
 
-    pub(super) async fn handle_sfu_file_chunk(&mut self, msg: &SignalingMessage) {
+    pub(super) async fn handle_sfu_file_chunk(
+        &mut self,
+        msg: &SignalingMessage,
+        inbound_supernode_id: Option<&str>,
+    ) {
         let tid = msg
             .payload
             .get("transfer_id")
@@ -2868,10 +2898,14 @@ impl ConnectionManager {
         let Ok(sealed) = b64.decode(raw_data) else {
             return;
         };
+        let Some(slot) = self.inbound_key_slot(inbound_supernode_id, room_id) else {
+            debug!("[room.file.v1] public-room chunk with no node to place it; dropping");
+            return;
+        };
         let epoch_u8: Option<u8> = epoch.try_into().ok();
         let plaintext = epoch_u8.and_then(|e| {
             crate::group_key::open_file_chunk(
-                &self.group_keys,
+                &self.slot_keys(&slot),
                 room_id,
                 &msg.sender,
                 &tid,
@@ -2886,7 +2920,7 @@ impl ConnectionManager {
                 &msg.sender[..8.min(msg.sender.len())]
             );
             if let Some(e) = epoch_u8 {
-                self.on_unopenable_room_frame(room_id, &msg.sender, e).await;
+                self.on_unopenable_room_frame(&slot, &msg.sender, e).await;
             }
             return;
         };
@@ -3109,7 +3143,8 @@ impl ConnectionManager {
                     if room_msg_type == MessageType::SfuFileChunk {
                         use base64::Engine;
                         let b64 = base64::engine::general_purpose::STANDARD;
-                        if !may_send_room_e2e_content(self.group_keys.has_real_key(room_id)) {
+                        let slot = self.key_slot(supernode_id, room_id);
+                        if !may_send_room_e2e_content(self.group_keys.has_real_key(&slot)) {
                             warn!("[room.file.v1] no real group key yet; dropping outbound chunk");
                             hold_file_data = true;
                             if !tid.is_empty() {
@@ -3133,7 +3168,7 @@ impl ConnectionManager {
                             .and_then(|s| b64.decode(s).ok())
                         {
                             match crate::group_key::seal_file_chunk(
-                                &self.group_keys,
+                                &self.slot_keys(&slot),
                                 room_id,
                                 &sender,
                                 &transfer_id,

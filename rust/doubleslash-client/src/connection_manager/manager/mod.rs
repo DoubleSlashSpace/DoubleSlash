@@ -16,6 +16,7 @@ mod inbound;
 mod invite;
 mod peer_session;
 mod room_cert;
+mod room_scope;
 mod room_session;
 mod routing;
 mod trust_invite;
@@ -162,6 +163,7 @@ pub struct ConnectionManager {
     identity: Arc<Identity>,
     device_id: Option<doubleslash_features::DeviceId>,
     room_device_rosters: HashMap<String, Vec<device_session::RoomEndpoint>>,
+    /// Own-device room-key handoff rounds, keyed by key slot.
     own_room_key_rounds: HashMap<String, device_session::OwnKeyRound>,
     /// Rooms already warned about an own-identity device without device
     /// routing (`ConnectionEvent::OwnDeviceOutdated`); cleared on recovery.
@@ -320,7 +322,9 @@ pub struct ConnectionManager {
     /// Sender-keys group keying for E2E room audio + room chat. The room's
     /// elected keyer (see [`Self::sync_room_membership`]) generates/rotates
     /// epoch keys and seals them to members over `SfuGroupKey`; every member
-    /// installs keys it receives. See [`crate::group_key`].
+    /// installs keys it receives. See [`crate::group_key`]. Keyed by key slot,
+    /// which is the room id for every room but the public one; see
+    /// [`room_scope`].
     group_keys: SenderKeysGroup,
     /// Last-seen member set per room we're in (`supernode_id:room_id` → member
     /// public_ids, excluding self), used to diff joins/leaves for rekeying.
@@ -392,16 +396,19 @@ pub struct ConnectionManager {
     /// about yet; reported once the node confirms the room.
     unpersisted_room_certs: HashSet<String>,
     /// Outstanding group-key distributions awaiting `SfuGroupKeyAck` from the
-    /// member. Keyed by `(room_id, member_public_id)`. Cleared on ACK, leave,
+    /// member. Keyed by `(slot, member_public_id)`. Cleared on ACK, leave,
     /// or max attempts. The elected keyer reseals on a short timer until ACK.
     pending_group_key_acks: HashMap<(String, String), PendingGroupKeyAck>,
     /// Rooms we are a member of but hold no key for, with the backoff state of
-    /// our outstanding `SfuGroupKeyRequest`. Keyed by `room_id`. Dropped once a
+    /// our outstanding `SfuGroupKeyRequest`. Keyed by slot. Dropped once a
     /// key is installed or we stop being a member of the room.
     ///
     /// This is the member half of the strand recovery: see
     /// [`MessageType::SfuGroupKeyRequest`](crate::protocol::MessageType::SfuGroupKeyRequest).
     group_key_requests: HashMap<String, GroupKeyRequest>,
+    /// Tags of the public-room key slots made this session, one per cluster.
+    /// See [`room_scope`].
+    default_room_slots: Vec<String>,
     /// When we last sent a trust invite to each room member, keyed by their
     /// unpadded public_id. Stops a repeated click from minting a fresh invite
     /// (and a fresh prompt on their side) every time.
@@ -643,6 +650,7 @@ impl ConnectionManager {
             unpersisted_room_certs: HashSet::new(),
             pending_group_key_acks: HashMap::new(),
             group_key_requests: HashMap::new(),
+            default_room_slots: Vec::new(),
             trust_invites_sent: HashMap::new(),
             trust_invites_received: HashMap::new(),
             pending_peer_reconnects: HashMap::new(),
@@ -828,31 +836,40 @@ impl ConnectionManager {
         self.expire_network_handover().await;
     }
 
-    /// Test-only: mint a real group key for `room_id`, as being elected keyer
+    /// Test-only: the key slot `room_id` reached through `node` keys under,
+    /// claimed as a real membership update would claim it. The other
+    /// group-key helpers take a slot; for any room but `default` that is the
+    /// room id itself.
+    #[cfg(test)]
+    pub(super) fn test_key_slot(&mut self, node: &str, room_id: &str) -> String {
+        self.claim_key_slot(node, room_id)
+    }
+
+    /// Test-only: mint a real group key for `slot`, as being elected keyer
     /// would. Room chat deliberately fails closed without one, so any test
     /// exercising the room text path has to establish keying first.
     #[cfg(test)]
-    pub(super) fn test_mint_group_key(&mut self, room_id: &str) {
-        self.group_keys.new_owner_epoch(room_id);
+    pub(super) fn test_mint_group_key(&mut self, slot: &str) {
+        self.group_keys.new_owner_epoch(slot);
     }
 
-    /// Test-only: rotate `room_id`'s group key without distributing it — the
+    /// Test-only: rotate `slot`'s group key without distributing it — the
     /// state a rotation some member never heard about leaves behind.
     #[cfg(test)]
-    pub(super) fn test_rotate_group_key(&mut self, room_id: &str) -> u8 {
-        self.group_keys.rotate(room_id).0
+    pub(super) fn test_rotate_group_key(&mut self, slot: &str) -> u8 {
+        self.group_keys.rotate(slot).0
     }
 
-    /// Test-only: the epoch this manager seals `room_id` traffic under.
+    /// Test-only: the epoch this manager seals `slot`'s traffic under.
     #[cfg(test)]
-    pub(super) fn test_group_key_epoch(&self, room_id: &str) -> u8 {
-        crate::group_key::GroupKeySource::current_epoch(&self.group_keys, room_id)
+    pub(super) fn test_group_key_epoch(&self, slot: &str) -> u8 {
+        crate::group_key::GroupKeySource::current_epoch(&self.group_keys, slot)
     }
 
-    /// Test-only: pretend `room_id`'s current epoch became current `by` ago.
+    /// Test-only: pretend `slot`'s current epoch became current `by` ago.
     #[cfg(test)]
-    pub(super) fn test_age_group_key(&mut self, room_id: &str, by: Duration) {
-        self.group_keys.backdate_current_epoch(room_id, by);
+    pub(super) fn test_age_group_key(&mut self, slot: &str, by: Duration) {
+        self.group_keys.backdate_current_epoch(slot, by);
     }
 
     /// Test-only: record `members` as `supernode_id`'s snapshot of `room_id`,
@@ -1297,9 +1314,7 @@ impl ConnectionManager {
                             let still_voice = self.current_room_id == room_id
                                 && self.current_supernode_id == supernode_id;
                             if !still_voice {
-                                self.group_keys.forget(&room_id);
-                                self.pending_group_key_acks
-                                    .retain(|(r, _), _| r != &room_id);
+                                self.forget_room_keys(&supernode_id, &room_id);
                                 self.room_group_members.remove(&room_key);
                                 self.room_voice_members.remove(&room_key);
                                 self.forget_room_device_scope(&supernode_id, &room_id);

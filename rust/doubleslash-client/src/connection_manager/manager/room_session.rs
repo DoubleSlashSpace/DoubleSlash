@@ -10,6 +10,7 @@ use crate::group_key::GroupKeySource;
 use crate::protocol::{MessageType, SignalingMessage};
 
 use super::super::events::ConnectionEvent;
+use super::room_scope::slot_label;
 use super::ConnectionManager;
 
 use crate::connection_fallback::{DirectFallbackCoordinator, PendingFallback};
@@ -515,9 +516,10 @@ impl ConnectionManager {
         Some(env)
     }
 
-    /// Owner: seal the group key for `(room_id, epoch)` to each member and send
+    /// Owner: seal the group key for `(slot, epoch)` to each member and send
     /// it (inside an `EncryptedSignal` envelope) so the supernode forwards it
-    /// blind. `members` must already exclude ourselves.
+    /// blind. `members` must already exclude ourselves. The message names the
+    /// slot's room, and for the public room its cluster (see [`super::room_scope`]).
     ///
     /// The **inner** `SfuGroupKey` is Ed25519-signed before sealing. The
     /// receiver unwraps the envelope and re-dispatches the inner message through
@@ -532,7 +534,7 @@ impl ConnectionManager {
     /// [`Self::retry_pending_group_keys`].
     pub(super) async fn distribute_group_key(
         &mut self,
-        room_id: &str,
+        slot: &str,
         epoch: u8,
         key: &[u8; 32],
         members: &[String],
@@ -542,9 +544,7 @@ impl ConnectionManager {
         for member in members {
             let mut inner = SignalingMessage::new(MessageType::SfuGroupKey, sender.clone());
             inner.source_device = self.device_id;
-            inner
-                .payload
-                .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+            self.put_slot_room(slot, &mut inner.payload);
             inner
                 .payload
                 .insert("epoch".to_owned(), Value::Number((epoch as u64).into()));
@@ -566,7 +566,7 @@ impl ConnectionManager {
                 self.dispatch_outbound(env).await;
                 let now = std::time::Instant::now();
                 self.pending_group_key_acks
-                    .entry((room_id.to_owned(), member.clone()))
+                    .entry((slot.to_owned(), member.clone()))
                     .and_modify(|p| {
                         p.epoch = epoch;
                         p.last_sent = now;
@@ -586,29 +586,43 @@ impl ConnectionManager {
         }
     }
 
-    /// Whether to install a sealed `SfuGroupKey` from `sender` for `room_id` at
-    /// `epoch`. Requires the sender to be the elected keyer for the current
-    /// membership view (including the sender if our snapshot is still empty —
-    /// join race) and the epoch to pass [`accept_group_key_epoch`]: current or
+    /// Whether to install a sealed `SfuGroupKey` from `sender` for `slot` at
+    /// `epoch`. Requires the sender to be in the room's membership as we hold
+    /// it (or to be us, on another device), to be the elected keyer of that
+    /// membership, and the epoch to pass [`accept_group_key_epoch`]: current or
     /// ahead by at most [`MAX_EPOCH_ADVANCE`], or any epoch when we have no real
     /// key yet.
+    ///
+    /// A sender we do not list is refused even while our snapshot is empty.
+    /// Counting them in would elect anyone whose id sorts first: a fresh
+    /// identity is cheap, and a supernode that pushed such a key to members
+    /// could open the room content it forwards. A real keyer our roster has
+    /// not caught up with reseals every 750 ms, and once the roster lists them
+    /// our own key request asks them directly.
     pub(super) fn accept_group_key_from(
         &self,
         sender: &str,
         device: Option<doubleslash_features::DeviceId>,
-        room_id: &str,
+        slot: &str,
         epoch: u8,
     ) -> bool {
-        if !self.elected_room_device(room_id, sender, device) {
+        if !self.elected_room_device(slot, sender, device) {
             return false;
         }
         let me = self.identity.public_id();
-        let union = union_members_for_room(&self.room_group_members, room_id);
-        let mut present: Vec<String> = union.iter().cloned().collect();
-        present.push(me);
-        if !present.iter().any(|m| m == sender) {
-            present.push(sender.to_owned());
+        let bare = |id: &str| id.trim_end_matches('=').to_owned();
+        let union = self.slot_members(slot);
+        if bare(sender) != bare(&me) && !union.iter().any(|m| bare(m) == bare(sender)) {
+            warn!(
+                "[group-key] refusing key for room {} from {}: not in its membership ({} listed)",
+                slot_label(slot),
+                &sender[..12.min(sender.len())],
+                union.len()
+            );
+            return false;
         }
+        let mut present: Vec<String> = union.into_iter().collect();
+        present.push(me);
         if !is_elected_keyer(&present, sender) {
             // Say *why*. A rejection here is indistinguishable from a hostile
             // key push unless the membership snapshot is visible, and the
@@ -618,7 +632,7 @@ impl ConnectionManager {
             warn!(
                 "[group-key] not electing {} for room {}: membership snapshot is [{}]",
                 &sender[..12.min(sender.len())],
-                room_id,
+                slot_label(slot),
                 sorted
                     .iter()
                     .map(|id| &id[..12.min(id.len())])
@@ -627,20 +641,18 @@ impl ConnectionManager {
             );
             return false;
         }
-        let has_real = self.group_keys.has_real_key(room_id);
-        let cur = self.group_keys.current_epoch(room_id);
+        let has_real = self.group_keys.has_real_key(slot);
+        let cur = self.group_keys.current_epoch(slot);
         accept_group_key_epoch(has_real, cur, epoch)
     }
 
-    /// Member → keyer: confirm we installed `(room_id, epoch)`. Sealed the same
+    /// Member → keyer: confirm we installed `(slot, epoch)`. Sealed the same
     /// way as `SfuGroupKey` so the supernode never sees the ack in the clear.
-    pub(super) async fn send_group_key_ack(&mut self, room_id: &str, epoch: u8, keyer: &str) {
+    pub(super) async fn send_group_key_ack(&mut self, slot: &str, epoch: u8, keyer: &str) {
         let mut inner =
             SignalingMessage::new(MessageType::SfuGroupKeyAck, self.identity.public_id());
         inner.source_device = self.device_id;
-        inner
-            .payload
-            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        self.put_slot_room(slot, &mut inner.payload);
         inner
             .payload
             .insert("epoch".to_owned(), Value::Number((epoch as u64).into()));
@@ -684,19 +696,19 @@ impl ConnectionManager {
     /// elected device answers, exactly as `SfuGroupKeyAck` already behaves.
     /// When that identity is ours and another of our devices is elected, the
     /// own-device handoff is re-asked instead.
-    pub(super) async fn request_group_key(&mut self, room_id: &str) {
+    pub(super) async fn request_group_key(&mut self, slot: &str) {
         // Holding the room's key is the whole point; stop asking the moment we
         // do. An old epoch does not count once the wire shows a newer one.
-        if self.group_keys.has_real_key(room_id) && !self.group_keys.is_behind(room_id) {
-            self.group_key_requests.remove(room_id);
+        if self.group_keys.has_real_key(slot) && !self.group_keys.is_behind(slot) {
+            self.group_key_requests.remove(slot);
             return;
         }
         let me = self.identity.public_id();
-        let union = union_members_for_room(&self.room_group_members, room_id);
+        let union = self.slot_members(slot);
         if union.is_empty() {
             // Nobody to ask. Alone in the room is not a strand: whoever else
             // shows up will trigger an ordinary join-edge distribution.
-            self.group_key_requests.remove(room_id);
+            self.group_key_requests.remove(slot);
             return;
         }
         let mut present: Vec<String> = union.into_iter().collect();
@@ -706,7 +718,7 @@ impl ConnectionManager {
         };
         let own_identity_keys = keyer.trim_end_matches('=') == me.trim_end_matches('=');
         if own_identity_keys
-            && (self.elected_room_device(room_id, &me, self.device_id)
+            && (self.elected_room_device(slot, &me, self.device_id)
                 || !present
                     .iter()
                     .any(|m| m.trim_end_matches('=') != me.trim_end_matches('=')))
@@ -714,13 +726,13 @@ impl ConnectionManager {
             // We are the keyer device: minting is `sync_room_membership`'s job
             // (it waits for a second member first), and asking ourselves is not
             // a path. Or only our own devices are here, which is not a strand.
-            self.group_key_requests.remove(room_id);
+            self.group_key_requests.remove(slot);
             return;
         }
         let keyer = keyer.clone();
 
         let now = Instant::now();
-        let attempts = match self.group_key_requests.get(room_id) {
+        let attempts = match self.group_key_requests.get(slot) {
             Some(req)
                 if now.duration_since(req.last_sent) < group_key_request_backoff(req.attempts) =>
             {
@@ -736,17 +748,17 @@ impl ConnectionManager {
             // `SfuGroupKeyRequest`. That round may already have settled on an
             // answer the sibling gave before it held a key, which left this
             // device unable to open or send room frames until the next rotation.
-            if !self.reopen_own_room_key_round(room_id) {
+            if !self.reopen_own_room_key_round(slot) {
                 return;
             }
             info!(
                 "[group-key] no key for room {}; asking our elected device (attempt {})",
-                &room_id[..8.min(room_id.len())],
+                slot_label(slot),
                 attempts + 1
             );
-            self.request_own_room_key(room_id).await;
+            self.request_own_room_key(slot).await;
             self.group_key_requests.insert(
-                room_id.to_owned(),
+                slot.to_owned(),
                 GroupKeyRequest {
                     last_sent: now,
                     attempts,
@@ -758,13 +770,11 @@ impl ConnectionManager {
         let mut inner =
             SignalingMessage::new(MessageType::SfuGroupKeyRequest, self.identity.public_id());
         inner.source_device = self.device_id;
-        inner
-            .payload
-            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        self.put_slot_room(slot, &mut inner.payload);
         let Ok(canonical) = inner.canonical_bytes() else {
             warn!(
                 "[group-key] could not canonicalize SfuGroupKeyRequest for room {}",
-                &room_id[..8.min(room_id.len())]
+                slot_label(slot)
             );
             return;
         };
@@ -780,13 +790,13 @@ impl ConnectionManager {
         };
         info!(
             "[group-key] no key for room {}; asking keyer {} (attempt {})",
-            &room_id[..8.min(room_id.len())],
+            slot_label(slot),
             &keyer[..8.min(keyer.len())],
             attempts + 1
         );
         self.dispatch_outbound(env).await;
         self.group_key_requests.insert(
-            room_id.to_owned(),
+            slot.to_owned(),
             GroupKeyRequest {
                 last_sent: now,
                 attempts,
@@ -806,33 +816,25 @@ impl ConnectionManager {
         if self.group_key_requests.is_empty() && self.room_group_members.is_empty() {
             return;
         }
-        // Snapshots are keyed `"{supernode_id}:{room_id}"`; supernode ids are
-        // base64url and room ids hex, so the first ':' is the only separator.
-        let mut rooms: Vec<String> = self
-            .room_group_members
-            .keys()
-            .filter_map(|key| key.split_once(':').map(|(_, room)| room.to_owned()))
-            .collect();
-        rooms.sort_unstable();
-        rooms.dedup();
+        let slots = self.member_slots();
         // Rooms we have asked about but no longer have any snapshot for: drop
         // the backoff state rather than leave it to age forever.
         self.group_key_requests
-            .retain(|room, _| rooms.contains(room));
-        for room in rooms {
-            self.request_group_key(&room).await;
+            .retain(|slot, _| slots.contains(slot));
+        for slot in slots {
+            self.request_group_key(&slot).await;
         }
     }
 
-    /// Keyer → member: serve an `SfuGroupKeyRequest` for `room_id`.
+    /// Keyer → member: serve an `SfuGroupKeyRequest` for `slot`.
     ///
     /// Hands out the current epoch and nothing older, to a peer the room's
     /// authoritative membership already contains — so it reveals nothing the
     /// requester could not receive by rejoining, and a non-member gets nothing
     /// at all. The outer `EncryptedSignal` has already proved `sender` holds the
     /// identity it claims.
-    pub(super) async fn serve_group_key_request(&mut self, room_id: &str, sender: &str) {
-        let union = union_members_for_room(&self.room_group_members, room_id);
+    pub(super) async fn serve_group_key_request(&mut self, slot: &str, sender: &str) {
+        let union = self.slot_members(slot);
         // Membership can spell one id padded or not. Seal and track under the
         // spelling membership uses, as every other distribution does.
         let Some(member) = union
@@ -843,7 +845,7 @@ impl ConnectionManager {
             debug!(
                 "[group-key] key request from {} for room {}: not a member — ignoring",
                 &sender[..8.min(sender.len())],
-                &room_id[..8.min(room_id.len())]
+                slot_label(slot)
             );
             return;
         };
@@ -851,21 +853,21 @@ impl ConnectionManager {
         let mut present: Vec<String> = union.into_iter().collect();
         present.push(me.clone());
         if !is_elected_keyer(&present, &me)
-            || !self.elected_room_device(room_id, &me, self.device_id)
-            || !self.own_room_key_ready(room_id)
+            || !self.elected_room_device(slot, &me, self.device_id)
+            || !self.own_room_key_ready(slot)
         {
             // Not ours to answer. The elected device got the same request —
             // device routing fanned it to every endpoint of this identity.
             return;
         }
-        if !self.group_keys.has_real_key(room_id) {
+        if !self.group_keys.has_real_key(slot) {
             // We are elected but hold nothing yet. `sync_room_membership` mints
             // once a second member is visible, and the requester is that member,
             // so this resolves itself on the next snapshot.
             return;
         }
-        let epoch = self.group_keys.current_epoch(room_id);
-        let pending = (room_id.to_owned(), member.clone());
+        let epoch = self.group_keys.current_epoch(slot);
+        let pending = (slot.to_owned(), member.clone());
         if self
             .pending_group_key_acks
             .get(&pending)
@@ -874,18 +876,18 @@ impl ConnectionManager {
             // Already on its way; the retry timer owns it.
             return;
         }
-        let Some(key) = self.group_keys.epoch_key(room_id, epoch) else {
+        let Some(key) = self.group_keys.epoch_key(slot, epoch) else {
             return;
         };
         info!(
             "[group-key] {} asked for room {}'s key; sealing epoch {}",
             &member[..8.min(member.len())],
-            &room_id[..8.min(room_id.len())],
+            slot_label(slot),
             epoch
         );
         // A fresh distribution, not one more attempt at a stale one.
         self.pending_group_key_acks.remove(&pending);
-        self.distribute_group_key(room_id, epoch, &key, &[member])
+        self.distribute_group_key(slot, epoch, &key, &[member])
             .await;
     }
 
@@ -902,35 +904,35 @@ impl ConnectionManager {
         let mut drop_keys: Vec<(String, String)> = Vec::new();
         let mut retries: Vec<(String, String, u8)> = Vec::new();
 
-        for ((room_id, member), pending) in &self.pending_group_key_acks {
-            let union = union_members_for_room(&self.room_group_members, room_id);
+        for ((slot, member), pending) in &self.pending_group_key_acks {
+            let union = self.slot_members(slot);
             if !union.contains(member) {
-                drop_keys.push((room_id.clone(), member.clone()));
+                drop_keys.push((slot.clone(), member.clone()));
                 continue;
             }
             let mut present: Vec<String> = union.iter().cloned().collect();
             present.push(me.clone());
             if !is_elected_keyer(&present, &me)
-                || !self.elected_room_device(room_id, &me, self.device_id)
-                || !self.own_room_key_ready(room_id)
+                || !self.elected_room_device(slot, &me, self.device_id)
+                || !self.own_room_key_ready(slot)
             {
                 // Another peer is now keyer — they will distribute.
-                drop_keys.push((room_id.clone(), member.clone()));
+                drop_keys.push((slot.clone(), member.clone()));
                 continue;
             }
             if pending.attempts >= GROUP_KEY_MAX_ATTEMPTS {
                 warn!(
                     "[group-key] giving up waiting for ack from {} room {} epoch {} after {} attempts",
                     &member[..8.min(member.len())],
-                    &room_id[..8.min(room_id.len())],
+                    slot_label(slot),
                     pending.epoch,
                     pending.attempts
                 );
-                drop_keys.push((room_id.clone(), member.clone()));
+                drop_keys.push((slot.clone(), member.clone()));
                 continue;
             }
             if now.duration_since(pending.last_sent) >= interval {
-                retries.push((room_id.clone(), member.clone(), pending.epoch));
+                retries.push((slot.clone(), member.clone(), pending.epoch));
             }
         }
 
@@ -938,19 +940,19 @@ impl ConnectionManager {
             self.pending_group_key_acks.remove(&k);
         }
 
-        for (room_id, member, epoch) in retries {
-            let Some(key) = self.group_keys.epoch_key(&room_id, epoch) else {
+        for (slot, member, epoch) in retries {
+            let Some(key) = self.group_keys.epoch_key(&slot, epoch) else {
                 // Key material gone (forgot / rotated out of retention) — stop.
-                self.pending_group_key_acks.remove(&(room_id, member));
+                self.pending_group_key_acks.remove(&(slot, member));
                 continue;
             };
             debug!(
                 "[group-key] resealing epoch {} to {} for room {} (awaiting ack)",
                 epoch,
                 &member[..8.min(member.len())],
-                &room_id[..8.min(room_id.len())]
+                slot_label(&slot)
             );
-            self.distribute_group_key(&room_id, epoch, &key, &[member])
+            self.distribute_group_key(&slot, epoch, &key, &[member])
                 .await;
         }
     }
@@ -1056,20 +1058,24 @@ impl ConnectionManager {
     ) {
         let room_key = format!("{supernode_id}:{room_id}");
         let me = self.identity.public_id();
+        // The cluster's copy of the room. Only the built-in public room needs
+        // this: every node hosts one, and an unrelated node's is another room.
+        let slot = self.claim_key_slot(supernode_id, room_id);
+        let slot = slot.as_str();
 
         // Cluster-wide union of this room's members BEFORE applying this node's
         // snapshot, then apply the snapshot and recompute. Snapshots exclude us,
         // so the union does too.
-        let union_old = union_members_for_room(&self.room_group_members, room_id);
-        let has_sibling = self.device_id.is_some() && self.room_devices(room_id, &me).len() > 1;
+        let union_old = self.slot_members(slot);
+        let has_sibling = self.device_id.is_some() && self.room_devices(slot, &me).len() > 1;
         let node_new: HashSet<String> = members
             .iter()
             .filter(|m| **m != me || has_sibling)
             .cloned()
             .collect();
         self.room_group_members.insert(room_key, node_new);
-        let union_new = union_members_for_room(&self.room_group_members, room_id);
-        self.request_own_room_key(room_id).await;
+        let union_new = self.slot_members(slot);
+        self.request_own_room_key(slot).await;
 
         // Keyer election over the union (plus us): only the deterministic winner
         // across the whole cluster distributes, so members never disagree on who
@@ -1077,26 +1083,27 @@ impl ConnectionManager {
         let mut present: Vec<String> = union_new.iter().cloned().collect();
         present.push(me.clone());
         let elected = is_elected_keyer(&present, &me);
-        let elected_device = self.elected_room_device(room_id, &me, self.device_id);
-        let own_ready = self.own_room_key_ready(room_id);
+        let elected_device = self.elected_room_device(slot, &me, self.device_id);
+        let own_ready = self.own_room_key_ready(slot);
         if !elected || !elected_device || !own_ready {
             if elected && elected_device && !own_ready {
                 // This device should key the room, but its own-device handoff has
                 // not settled. That handoff is otherwise silent, so say so.
                 tracing::debug!(
-                    "[group-key] room {room_id}: waiting on own-device key handoff before keying (own_devices={})",
-                    self.room_devices(room_id, &me).len()
+                    "[group-key] room {}: waiting on own-device key handoff before keying (own_devices={})",
+                    slot_label(slot),
+                    self.room_devices(slot, &me).len()
                 );
             }
             // Not the keyer: drop any pending seals we queued while we briefly
             // thought we were (solo bootstrap race). Keep installed key material
             // until a legitimate keyer's SfuGroupKey overwrites it.
-            self.pending_group_key_acks.retain(|(r, _), _| r != room_id);
+            self.pending_group_key_acks.retain(|(r, _), _| r != slot);
             // If we are in this room holding no key, say so. The keyer only
             // distributes on membership edges and on frames sealed under an old
             // epoch, and a member that restarted produces neither — it never
             // left the union, and it cannot send while unkeyed.
-            self.request_group_key(room_id).await;
+            self.request_group_key(slot).await;
             return;
         }
 
@@ -1110,71 +1117,70 @@ impl ConnectionManager {
             // stranded member can be traced to the edge that stranded it.
             info!(
                 "[group-key] keyer view of room {} changed via {}: -[{}] +[{}] now {} member(s); per node {}",
-                &room_id[..8.min(room_id.len())],
+                slot_label(slot),
                 &supernode_id[..8.min(supernode_id.len())],
                 short_ids(&departed),
                 short_ids(&added),
                 union_new.len(),
-                self.room_snapshot_sizes(room_id)
+                self.room_snapshot_sizes(slot)
             );
         }
 
         // Drop pending acks for members who left this room entirely.
         self.pending_group_key_acks
-            .retain(|(r, m), _| r != room_id || union_new.contains(m));
+            .retain(|(r, m), _| r != slot || union_new.contains(m));
 
         // Defer first real-key generation until at least one *other* member is
         // present. Solo minting was the dual-keyer bootstrap race: both peers
         // join alone, each mint a different epoch-0 key, then cannot open each
         // other's audio until a later reseal. Waiting for a non-empty union
         // means only the elected keyer mints once both are visible.
-        let has_real = self.group_keys.has_real_key(room_id);
+        let has_real = self.group_keys.has_real_key(slot);
         if should_mint_first_room_key(true, has_real, union_new.len()) {
             // First keying: generate epoch 0 and seal to everyone present.
             // (Caller already established we are elected keyer.)
-            let (epoch, key) = self.group_keys.new_owner_epoch(room_id);
+            let (epoch, key) = self.group_keys.new_owner_epoch(slot);
             let all: Vec<String> = union_new.iter().cloned().collect();
             info!(
                 "[group-key] minting epoch {} for room {} to [{}]",
                 epoch,
-                &room_id[..8.min(room_id.len())],
+                slot_label(slot),
                 short_ids(&all)
             );
-            self.distribute_group_key(room_id, epoch, &key, &all).await;
+            self.distribute_group_key(slot, epoch, &key, &all).await;
         } else if has_real && removed {
             // A member left the cluster entirely → rotate for forward secrecy
             // and reseal to the rest.
-            let (epoch, key) = self.group_keys.rotate(room_id);
+            let (epoch, key) = self.group_keys.rotate(slot);
             let all: Vec<String> = union_new.iter().cloned().collect();
             info!(
                 "[group-key] rotating room {} to epoch {} after [{}] left; sealing to [{}]",
-                &room_id[..8.min(room_id.len())],
+                slot_label(slot),
                 epoch,
                 short_ids(&departed),
                 short_ids(&all)
             );
             // Stale-epoch pendings for this room are obsolete after rotate.
-            self.pending_group_key_acks.retain(|(r, _), _| r != room_id);
-            self.distribute_group_key(room_id, epoch, &key, &all).await;
+            self.pending_group_key_acks.retain(|(r, _), _| r != slot);
+            self.distribute_group_key(slot, epoch, &key, &all).await;
         } else if has_real && !added.is_empty() {
             // Pure join(s) → seal the current epoch to the newcomers only.
-            let epoch = self.group_keys.current_epoch(room_id);
-            if let Some(key) = self.group_keys.epoch_key(room_id, epoch) {
-                self.distribute_group_key(room_id, epoch, &key, &added)
-                    .await;
+            let epoch = self.group_keys.current_epoch(slot);
+            if let Some(key) = self.group_keys.epoch_key(slot, epoch) {
+                self.distribute_group_key(slot, epoch, &key, &added).await;
             }
         }
         // else: elected but alone (or still no real key and no others) — wait.
     }
 
-    /// `node=size` for every supernode snapshot of `room_id`, for log lines.
-    fn room_snapshot_sizes(&self, room_id: &str) -> String {
+    /// `node=size` for every supernode snapshot of `slot`, for log lines.
+    fn room_snapshot_sizes(&self, slot: &str) -> String {
         let mut sizes: Vec<String> = self
             .room_group_members
             .iter()
             .filter_map(|(key, members)| {
-                let (node, room) = key.split_once(':')?;
-                (room == room_id)
+                let (node, _) = key.split_once(':')?;
+                self.scope_in_slot(key, slot)
                     .then(|| format!("{}={}", &node[..8.min(node.len())], members.len()))
             })
             .collect();
@@ -1189,16 +1195,11 @@ impl ConnectionManager {
     /// routes its failure here rather than just dropping it. Which side is
     /// behind decides who moves: a keyer behind the room mints above it, a
     /// member behind it asks the keyer, and a sender behind us is resealed to.
-    pub(super) async fn on_unopenable_room_frame(
-        &mut self,
-        room_id: &str,
-        sender: &str,
-        epoch: u8,
-    ) {
-        self.group_keys.note_observed_epoch(room_id, epoch);
-        self.rekey_room_if_behind(room_id).await;
-        self.request_group_key(room_id).await;
-        self.reseal_to_lagging_member(room_id, sender, epoch).await;
+    pub(super) async fn on_unopenable_room_frame(&mut self, slot: &str, sender: &str, epoch: u8) {
+        self.group_keys.note_observed_epoch(slot, epoch);
+        self.rekey_room_if_behind(slot).await;
+        self.request_group_key(slot).await;
+        self.reseal_to_lagging_member(slot, sender, epoch).await;
     }
 
     /// Catch up when the room has moved to an epoch we cannot open.
@@ -1217,17 +1218,17 @@ impl ConnectionManager {
     /// `current + 1` rotation, which is exactly what it is.
     ///
     /// No-op unless we are the elected keyer and genuinely behind.
-    pub(super) async fn rekey_room_if_behind(&mut self, room_id: &str) {
-        if !self.group_keys.is_behind(room_id) {
+    pub(super) async fn rekey_room_if_behind(&mut self, slot: &str) {
+        if !self.group_keys.is_behind(slot) {
             return;
         }
         let me = self.identity.public_id();
-        let union = union_members_for_room(&self.room_group_members, room_id);
+        let union = self.slot_members(slot);
         let mut present: Vec<String> = union.iter().cloned().collect();
         present.push(me.clone());
         if !is_elected_keyer(&present, &me)
-            || !self.elected_room_device(room_id, &me, self.device_id)
-            || !self.own_room_key_ready(room_id)
+            || !self.elected_room_device(slot, &me, self.device_id)
+            || !self.own_room_key_ready(slot)
         {
             // Someone else keys this room; they will distribute and we will be
             // sent the epoch we are missing.
@@ -1238,17 +1239,17 @@ impl ConnectionManager {
             return;
         }
 
-        let (epoch, key) = self.group_keys.rotate(room_id);
+        let (epoch, key) = self.group_keys.rotate(slot);
         info!(
             "[group-key] room {} moved ahead of us; minting epoch {} for {} member(s)",
-            &room_id[..8.min(room_id.len())],
+            slot_label(slot),
             epoch,
             union.len()
         );
         // Anything pending was for an epoch the room has already passed.
-        self.pending_group_key_acks.retain(|(r, _), _| r != room_id);
+        self.pending_group_key_acks.retain(|(r, _), _| r != slot);
         let all: Vec<String> = union.iter().cloned().collect();
-        self.distribute_group_key(room_id, epoch, &key, &all).await;
+        self.distribute_group_key(slot, epoch, &key, &all).await;
     }
 
     /// Reopen distribution to a member still sealing under an old epoch.
@@ -1260,18 +1261,18 @@ impl ConnectionManager {
     /// No-op unless we are the elected keyer and `sender` is a member.
     pub(super) async fn reseal_to_lagging_member(
         &mut self,
-        room_id: &str,
+        slot: &str,
         sender: &str,
         sender_epoch: u8,
     ) {
-        let Some(age) = self.group_keys.current_epoch_age(room_id) else {
+        let Some(age) = self.group_keys.current_epoch_age(slot) else {
             return;
         };
-        let epoch = self.group_keys.current_epoch(room_id);
+        let epoch = self.group_keys.current_epoch(slot);
         if !should_reseal_to_lagging_member(sender_epoch, epoch, age) {
             return;
         }
-        let union = union_members_for_room(&self.room_group_members, room_id);
+        let union = self.slot_members(slot);
         // Membership can spell one id padded or not. Seal and track under the
         // spelling membership uses, as every other distribution does.
         let Some(member) = union
@@ -1285,12 +1286,12 @@ impl ConnectionManager {
         let mut present: Vec<String> = union.into_iter().collect();
         present.push(me.clone());
         if !is_elected_keyer(&present, &me)
-            || !self.elected_room_device(room_id, &me, self.device_id)
-            || !self.own_room_key_ready(room_id)
+            || !self.elected_room_device(slot, &me, self.device_id)
+            || !self.own_room_key_ready(slot)
         {
             return;
         }
-        let pending = (room_id.to_owned(), member.clone());
+        let pending = (slot.to_owned(), member.clone());
         if self
             .pending_group_key_acks
             .get(&pending)
@@ -1299,19 +1300,19 @@ impl ConnectionManager {
             // Already on its way; the retry timer owns it.
             return;
         }
-        let Some(key) = self.group_keys.epoch_key(room_id, epoch) else {
+        let Some(key) = self.group_keys.epoch_key(slot, epoch) else {
             return;
         };
         info!(
             "[group-key] {} is still on epoch {} in room {}; resealing epoch {}",
             &member[..8.min(member.len())],
             sender_epoch,
-            &room_id[..8.min(room_id.len())],
+            slot_label(slot),
             epoch
         );
         // A fresh distribution, not one more attempt at a stale one.
         self.pending_group_key_acks.remove(&pending);
-        self.distribute_group_key(room_id, epoch, &key, &[member])
+        self.distribute_group_key(slot, epoch, &key, &[member])
             .await;
     }
 
@@ -1450,8 +1451,7 @@ impl ConnectionManager {
         let keep_chat = self.chat_active_rooms.contains(&room_key);
         if !keep_chat {
             // Fully leaving this room's content surface.
-            self.group_keys.forget(room_id);
-            self.pending_group_key_acks.retain(|(r, _), _| r != room_id);
+            self.forget_room_keys(supernode_id, room_id);
             self.room_group_members.remove(&room_key);
             self.room_voice_members.remove(&room_key);
             self.forget_room_device_scope(supernode_id, room_id);
@@ -1869,8 +1869,10 @@ impl ConnectionManager {
         members: &[String],
         chat_members: &[String],
     ) {
-        let voice_before = union_members_for_room(&self.room_voice_members, room_id);
-        let text_before = union_members_for_room(&self.room_group_members, room_id);
+        // This room's people only: another cluster's public room shares the id.
+        let slot = self.key_slot(supernode_id, room_id);
+        let voice_before = self.slot_union(&self.room_voice_members, &slot);
+        let text_before = self.slot_members(&slot);
 
         let me = self.identity.public_id();
         let voice: HashSet<String> = members
@@ -1883,8 +1885,8 @@ impl ConnectionManager {
         self.sync_room_membership(supernode_id, room_id, chat_members)
             .await;
 
-        let voice_after = union_members_for_room(&self.room_voice_members, room_id);
-        let text_after = union_members_for_room(&self.room_group_members, room_id);
+        let voice_after = self.slot_union(&self.room_voice_members, &slot);
+        let text_after = self.slot_members(&slot);
         if roster_gained(&voice_before, &voice_after) || roster_gained(&text_before, &text_after) {
             self.reannounce_video_state(room_id).await;
         }
@@ -1961,19 +1963,20 @@ impl ConnectionManager {
         }
         let sender = self.identity.public_id();
         let room_id = self.current_room_id.clone();
+        let slot = self.voice_key_slot();
         let supernode_id = self.room_media_route();
 
         // Same fail-closed rule as audio: never emit content the relay could
         // derive. The deterministic fallback key is a function of room_id, so
         // it is not supernode-opaque.
-        if !may_send_room_e2e_content(self.group_keys.has_real_key(&room_id)) {
+        if !may_send_room_e2e_content(self.group_keys.has_real_key(&slot)) {
             warn!("[room.video.sfu] no real group key yet; dropping frame");
             return;
         }
 
         let seq = self.room_video_seq;
         let Some(sealed) = crate::group_key::seal_media_frame(
-            &self.group_keys,
+            &self.slot_keys(&slot),
             crate::group_key::MediaKind::Video,
             &room_id,
             &sender,
@@ -2068,19 +2071,20 @@ impl ConnectionManager {
         }
         let sender = self.identity.public_id();
         let room_id = self.current_room_id.clone();
+        let slot = self.voice_key_slot();
         let supernode_id = self.room_media_route();
 
         // Same fail-closed rule as every other room content type: never emit
         // something the relay could derive. The deterministic fallback key is a
         // function of room_id, so it is not supernode-opaque.
-        if !may_send_room_e2e_content(self.group_keys.has_real_key(&room_id)) {
+        if !may_send_room_e2e_content(self.group_keys.has_real_key(&slot)) {
             warn!("[room.audio.content.sfu] no real group key yet; dropping frame");
             return;
         }
 
         let seq = self.room_content_audio_seq;
         let Some(sealed) = crate::group_key::seal_media_frame(
-            &self.group_keys,
+            &self.slot_keys(&slot),
             crate::group_key::MediaKind::ContentAudio,
             &room_id,
             &sender,
@@ -2157,6 +2161,7 @@ impl ConnectionManager {
         }
         let sender = self.identity.public_id();
         let room_id = self.current_room_id.clone();
+        let slot = self.voice_key_slot();
         // Prefer a live cluster sibling when the original room host is offline.
         let supernode_id = self.room_media_route();
         use base64::Engine;
@@ -2165,13 +2170,13 @@ impl ConnectionManager {
         // fallback is not supernode-opaque (key = f(room_id)); drop until the
         // elected keyer's SfuGroupKey is installed. A few 20 ms frames of
         // silence at join is preferable to content the relay can derive.
-        if !may_send_room_e2e_content(self.group_keys.has_real_key(&room_id)) {
+        if !may_send_room_e2e_content(self.group_keys.has_real_key(&slot)) {
             warn!("[room.audio.sfu] no real group key yet; dropping frame");
             return;
         }
         let seq = self.room_audio_seq;
         let Some(sealed) = crate::group_key::seal_voice_frame(
-            &self.group_keys,
+            &self.slot_keys(&slot),
             &room_id,
             &sender,
             seq,
@@ -2265,7 +2270,8 @@ impl ConnectionManager {
         // installed — the deterministic fallback is not confidential vs. the
         // supernode (it knows `room_id`), and cleartext is worse. Keying is
         // near-instant at join with ACK/reseal.
-        if !may_send_room_e2e_content(self.group_keys.has_real_key(room_id)) {
+        let slot = self.key_slot(supernode_id, room_id);
+        if !may_send_room_e2e_content(self.group_keys.has_real_key(&slot)) {
             warn!(
                 "[room.chat] no real group key for room {} yet; dropping outbound message (route={})",
                 &room_id[..12.min(room_id.len())],
@@ -2274,7 +2280,7 @@ impl ConnectionManager {
             return;
         }
         let Some((epoch, sealed)) = crate::group_key::seal_chat_body(
-            &self.group_keys,
+            &self.slot_keys(&slot),
             room_id,
             &sender,
             message_id,
@@ -2753,6 +2759,109 @@ mod tests {
 
     /// The timer is what makes recovery eventual: a member that restarts into a
     /// quiet room gets no further membership updates to prompt it.
+    /// An identity whose id sorts before `than`.
+    fn sorting_before(than: &str) -> Arc<Identity> {
+        loop {
+            let id = Arc::new(Identity::generate());
+            if id.public_id().trim_end_matches('=') < than.trim_end_matches('=') {
+                return id;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_from_someone_the_room_does_not_list_is_refused() {
+        // A fresh identity that sorts first would win any election it were
+        // counted in. Pushed by whoever forwards the room, its key would let
+        // them open what members then send.
+        let (keyer, mut member) = stranded();
+        let member_pub = member.manager.identity.public_id();
+        let mut stranger = client(sorting_before(&keyer.manager.identity.public_id()));
+        stranger.manager.group_keys.install(ROOM, EPOCH, [5; 32]);
+        stranger
+            .manager
+            .distribute_group_key(ROOM, EPOCH, &[5; 32], std::slice::from_ref(&member_pub))
+            .await;
+
+        assert_eq!(forward(&mut stranger, &mut member).await, 1);
+        assert!(!member.manager.group_keys.has_real_key(ROOM));
+    }
+
+    #[tokio::test]
+    async fn an_empty_roster_elects_nobody_who_sends_a_key() {
+        let (_keyer, mut member) = stranded();
+        member.manager.room_group_members.clear();
+        let member_pub = member.manager.identity.public_id();
+        let mut stranger = client(sorting_before(&member_pub));
+        stranger.manager.group_keys.install(ROOM, EPOCH, [5; 32]);
+        stranger
+            .manager
+            .distribute_group_key(ROOM, EPOCH, &[5; 32], &[member_pub])
+            .await;
+
+        assert_eq!(forward(&mut stranger, &mut member).await, 1);
+        assert!(!member.manager.group_keys.has_real_key(ROOM));
+    }
+
+    #[tokio::test]
+    async fn a_keyer_heard_before_our_roster_lists_them_keys_us_once_it_does() {
+        let (mut keyer, mut member) = stranded();
+        let (keyer_pub, member_pub) = (
+            keyer.manager.identity.public_id(),
+            member.manager.identity.public_id(),
+        );
+        // The keyer's seal outran our roster: refused for now.
+        member.manager.room_group_members.clear();
+        keyer
+            .manager
+            .distribute_group_key(ROOM, EPOCH, &KEY, std::slice::from_ref(&member_pub))
+            .await;
+        assert_eq!(forward(&mut keyer, &mut member).await, 1);
+        assert!(!member.manager.group_keys.has_real_key(ROOM));
+        while member.outgoing.try_recv().is_ok() {}
+
+        // The roster arrives and we ask the keyer it names. Its distribution is
+        // still awaiting our ack, so it leaves the request to its own resend.
+        member
+            .manager
+            .sync_room_membership(HOST, ROOM, &[keyer_pub, member_pub.clone()])
+            .await;
+        assert_eq!(forward(&mut member, &mut keyer).await, 1, "request sent");
+        assert_eq!(forward(&mut keyer, &mut member).await, 0);
+
+        let pending = (ROOM.to_owned(), member_pub);
+        keyer
+            .manager
+            .pending_group_key_acks
+            .get_mut(&pending)
+            .expect("still awaiting our ack")
+            .last_sent -= Duration::from_millis(GROUP_KEY_RETRY_INTERVAL_MS + 1);
+        keyer.manager.retry_pending_group_keys().await;
+        assert_eq!(forward(&mut keyer, &mut member).await, 1, "resealed");
+        assert_eq!(member.manager.group_keys.epoch_key(ROOM, EPOCH), Some(KEY));
+    }
+
+    #[tokio::test]
+    async fn a_keyer_listed_without_padding_is_still_accepted() {
+        let (mut keyer, mut member) = stranded();
+        let keyer_pub = keyer.manager.identity.public_id();
+        let member_pub = member.manager.identity.public_id();
+        assert!(
+            keyer_pub.ends_with('='),
+            "public ids are padded on the wire"
+        );
+        member.manager.room_group_members.insert(
+            format!("{HOST}:{ROOM}"),
+            HashSet::from([keyer_pub.trim_end_matches('=').to_owned()]),
+        );
+        keyer
+            .manager
+            .distribute_group_key(ROOM, EPOCH, &KEY, &[member_pub])
+            .await;
+        assert_eq!(forward(&mut keyer, &mut member).await, 1);
+        assert_eq!(member.manager.group_keys.epoch_key(ROOM, EPOCH), Some(KEY));
+    }
+
     #[tokio::test]
     async fn the_retry_timer_asks_for_rooms_we_hold_no_key_for() {
         let (mut keyer, mut member) = stranded();

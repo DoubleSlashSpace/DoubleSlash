@@ -47,17 +47,17 @@ pub(super) struct OwnKeyRound {
 impl ConnectionManager {
     pub(super) fn forget_room_device_scope(&mut self, host: &str, room: &str) {
         self.room_device_rosters.remove(&format!("{host}:{room}"));
-        self.own_room_key_rounds.remove(room);
-        let suffix = format!(":{room}");
+        let slot = self.key_slot(host, room);
+        self.own_room_key_rounds.remove(&slot);
+        // Another node of the same room may still hold a roster for it; the
+        // round restarts over that one.
         let remaining = self
             .room_device_rosters
             .iter()
-            .find(|(scope, _)| scope.ends_with(&suffix))
-            .map(|(scope, roster)| {
-                (
-                    scope[..scope.len() - suffix.len()].to_owned(),
-                    roster.clone(),
-                )
+            .find(|(scope, _)| self.scope_in_slot(scope, &slot))
+            .and_then(|(scope, roster)| {
+                let (node, _) = scope.split_once(':')?;
+                Some((node.to_owned(), roster.clone()))
             });
         if let Some((host, roster)) = remaining {
             if let Ok(value) = serde_json::to_value(roster) {
@@ -105,11 +105,11 @@ impl ConnectionManager {
         }
     }
 
-    pub(super) fn room_devices(&self, room_id: &str, identity: &str) -> BTreeSet<Option<DeviceId>> {
-        let suffix = format!(":{room_id}");
+    /// Every device of `identity` that `slot`'s room lists, across its nodes.
+    pub(super) fn room_devices(&self, slot: &str, identity: &str) -> BTreeSet<Option<DeviceId>> {
         self.room_device_rosters
             .iter()
-            .filter(|(scope, _)| scope.ends_with(&suffix))
+            .filter(|(scope, _)| self.scope_in_slot(scope, slot))
             .flat_map(|(_, roster)| roster.iter())
             .filter(|endpoint| {
                 endpoint.identity.trim_end_matches('=') == identity.trim_end_matches('=')
@@ -128,13 +128,15 @@ impl ConnectionManager {
             return true;
         };
         let scope = format!("{supernode}:{room}");
+        // Rounds are per copy of the room: one per cluster for the public room.
+        let slot = self.claim_key_slot(supernode, room);
         let roster = value
             .cloned()
             .and_then(|value| serde_json::from_value::<Vec<RoomEndpoint>>(value).ok());
         let Some(roster) = roster.filter(|roster| roster.len() <= 1024) else {
             tracing::debug!("[own-room-key] {room}: no usable device roster from {supernode}");
             self.room_device_rosters.remove(&scope);
-            self.own_room_key_rounds.remove(room);
+            self.own_room_key_rounds.remove(&slot);
             self.clear_outdated_warning_if_unrostered(room);
             return false;
         };
@@ -146,12 +148,12 @@ impl ConnectionManager {
                 "[own-room-key] {room}: roster from {supernode} does not list this device"
             );
             self.room_device_rosters.remove(&scope);
-            self.own_room_key_rounds.remove(room);
+            self.own_room_key_rounds.remove(&slot);
             self.clear_outdated_warning_if_unrostered(room);
             return false;
         }
         self.room_device_rosters.insert(scope, roster);
-        let devices = self.room_devices(room, &self.identity.public_id());
+        let devices = self.room_devices(&slot, &self.identity.public_id());
         if devices.contains(&None) {
             // Another device signed in as us runs a build without device
             // routing. Keys cannot be coordinated with it, so the round is
@@ -168,7 +170,7 @@ impl ConnectionManager {
                     },
                 );
             }
-            self.own_room_key_rounds.remove(room);
+            self.own_room_key_rounds.remove(&slot);
             return false;
         }
         self.clear_outdated_own_device(room);
@@ -177,17 +179,19 @@ impl ConnectionManager {
                 "[own-room-key] {room}: no round ({} devices exceeds the live route limit)",
                 devices.len()
             );
-            self.own_room_key_rounds.remove(room);
+            self.own_room_key_rounds.remove(&slot);
             return false;
         }
         let members: BTreeSet<_> = devices.into_iter().flatten().collect();
         if self
             .own_room_key_rounds
-            .get(room)
+            .get(&slot)
             .is_some_and(|round| round.members == members)
         {
             return true;
         }
+        // Both devices compute this, and their slot tags may differ: hash the
+        // room id itself.
         let mut hash = Sha256::new();
         hash.update(b"doubleslash/own-room-key-roster/v1\0");
         hash.update(room.as_bytes());
@@ -201,7 +205,7 @@ impl ConnectionManager {
             members.len()
         );
         self.own_room_key_rounds.insert(
-            room.to_owned(),
+            slot,
             OwnKeyRound {
                 members,
                 heard: HashSet::new(),
@@ -214,11 +218,11 @@ impl ConnectionManager {
         true
     }
 
-    pub(super) fn own_room_key_ready(&self, room: &str) -> bool {
+    pub(super) fn own_room_key_ready(&self, slot: &str) -> bool {
         let Some(me) = self.device_id else {
             return true;
         };
-        self.own_room_key_rounds.get(room).is_some_and(|round| {
+        self.own_room_key_rounds.get(slot).is_some_and(|round| {
             !round.conflict
                 && round
                     .members
@@ -229,18 +233,18 @@ impl ConnectionManager {
 
     pub(super) fn elected_room_device(
         &self,
-        room: &str,
+        slot: &str,
         identity: &str,
         device: Option<DeviceId>,
     ) -> bool {
         if self.device_id.is_none() {
             return device.is_none();
         }
-        let devices = self.room_devices(room, identity);
+        let devices = self.room_devices(slot, identity);
         devices.first().is_some_and(|first| *first == device)
     }
 
-    /// Start `room`'s round over with a fresh challenge, so the next
+    /// Start `slot`'s round over with a fresh challenge, so the next
     /// [`Self::request_own_room_key`] asks every sibling again.
     ///
     /// A round settles once each sibling has answered, and an answer from a
@@ -249,8 +253,8 @@ impl ConnectionManager {
     /// key, so a device still keyless once others are present re-asks rather
     /// than wait for a rotation. The fresh challenge makes any reply to the
     /// earlier request stale.
-    pub(super) fn reopen_own_room_key_round(&mut self, room: &str) -> bool {
-        let Some(round) = self.own_room_key_rounds.get_mut(room) else {
+    pub(super) fn reopen_own_room_key_round(&mut self, slot: &str) -> bool {
+        let Some(round) = self.own_room_key_rounds.get_mut(slot) else {
             return false;
         };
         round.heard.clear();
@@ -260,17 +264,18 @@ impl ConnectionManager {
     }
 
     pub(super) async fn retry_own_room_key_sync(&mut self) {
-        let rooms: Vec<_> = self.own_room_key_rounds.keys().cloned().collect();
-        for room in rooms {
-            self.request_own_room_key(&room).await;
+        let slots: Vec<_> = self.own_room_key_rounds.keys().cloned().collect();
+        for slot in slots {
+            self.request_own_room_key(&slot).await;
         }
     }
 
-    pub(super) async fn request_own_room_key(&mut self, room: &str) {
+    pub(super) async fn request_own_room_key(&mut self, slot: &str) {
         let Some(me) = self.device_id else {
             return;
         };
-        let Some(round) = self.own_room_key_rounds.get_mut(room) else {
+        let room = super::room_scope::slot_room(slot);
+        let Some(round) = self.own_room_key_rounds.get_mut(slot) else {
             return;
         };
         if round.conflict
@@ -301,11 +306,14 @@ impl ConnectionManager {
             targets.len()
         );
         for device in targets {
-            self.send_own_room_key_frame(device, payload.clone()).await;
+            self.send_own_room_key_frame(slot, device, payload.clone())
+                .await;
         }
     }
 
-    async fn send_own_room_key_frame(&mut self, device: DeviceId, payload: Value) {
+    /// Send one handoff frame about `slot` to our own `device`. The payload's
+    /// room is set from the slot, with the cluster for the public room.
+    async fn send_own_room_key_frame(&mut self, slot: &str, device: DeviceId, payload: Value) {
         let mut inner =
             SignalingMessage::new(MessageType::SfuDeviceKeySync, self.identity.public_id());
         inner.target = Some(self.identity.public_id());
@@ -314,6 +322,7 @@ impl ConnectionManager {
             return;
         };
         inner.payload = payload.clone().into_iter().collect();
+        self.put_slot_room(slot, &mut inner.payload);
         let Some(json) = self.sign_message_json(&mut inner) else {
             return;
         };
@@ -555,7 +564,12 @@ impl ConnectionManager {
         let Some(room) = message.payload.get("room_id").and_then(Value::as_str) else {
             return;
         };
-        let Some(round) = self.own_room_key_rounds.get(room) else {
+        let Some(slot) = self.slot_from_wire(room, &message.payload, &message.sender) else {
+            tracing::debug!("[own-room-key] {room}: sync for a copy of the room we are not in");
+            return;
+        };
+        let slot = slot.as_str();
+        let Some(round) = self.own_room_key_rounds.get(slot) else {
             tracing::debug!("[own-room-key] {room}: sync from a sibling but no round here");
             return;
         };
@@ -577,15 +591,15 @@ impl ConnectionManager {
             return;
         };
         if message.payload.get("request").and_then(Value::as_bool) == Some(true) {
-            let epoch = self.group_keys.current_epoch(room);
+            let epoch = self.group_keys.current_epoch(slot);
             let key = self
                 .group_keys
-                .has_real_key(room)
-                .then(|| self.group_keys.epoch_key(room, epoch))
+                .has_real_key(slot)
+                .then(|| self.group_keys.epoch_key(slot, epoch))
                 .flatten();
             let payload = json!({"room_id": room, "roster": round.fingerprint, "challenge": challenge,
                 "request": false, "epoch": epoch, "key": key.map(|key| crate::crypto::b64url_encode(&key))});
-            self.send_own_room_key_frame(sender, payload).await;
+            self.send_own_room_key_frame(slot, sender, payload).await;
             tracing::debug!("[own-room-key] {room}: answered a sibling key request");
             return;
         }
@@ -616,10 +630,10 @@ impl ConnectionManager {
             else {
                 return;
             };
-            let has_key = self.group_keys.has_real_key(room);
-            let current = self.group_keys.current_epoch(room);
-            if has_key && current == epoch && self.group_keys.epoch_key(room, epoch) != Some(key) {
-                if let Some(round) = self.own_room_key_rounds.get_mut(room) {
+            let has_key = self.group_keys.has_real_key(slot);
+            let current = self.group_keys.current_epoch(slot);
+            if has_key && current == epoch && self.group_keys.epoch_key(slot, epoch) != Some(key) {
+                if let Some(round) = self.own_room_key_rounds.get_mut(slot) {
                     round.conflict = true;
                     tracing::debug!(
                         "[own-room-key] {room}: sibling holds a different key at epoch {epoch}"
@@ -628,10 +642,10 @@ impl ConnectionManager {
                 return;
             }
             if !has_key || (epoch != current && accept_group_key_epoch(true, current, epoch)) {
-                self.group_keys.install(room, epoch, key);
+                self.group_keys.install(slot, epoch, key);
             }
         }
-        if let Some(round) = self.own_room_key_rounds.get_mut(room) {
+        if let Some(round) = self.own_room_key_rounds.get_mut(slot) {
             round.heard.insert(sender);
             tracing::debug!(
                 "[own-room-key] {room}: heard sibling ({} of {} siblings)",
@@ -640,16 +654,13 @@ impl ConnectionManager {
             );
         }
         // Reconcile after handoff without inventing a new membership snapshot.
-        let suffix = format!(":{room}");
         let snapshot = self
             .room_group_members
             .iter()
-            .find(|(scope, _)| scope.ends_with(&suffix))
-            .map(|(scope, members)| {
-                (
-                    scope[..scope.len() - suffix.len()].to_owned(),
-                    members.iter().cloned().collect::<Vec<_>>(),
-                )
+            .find(|(scope, _)| self.scope_in_slot(scope, slot))
+            .and_then(|(scope, members)| {
+                let (host, _) = scope.split_once(':')?;
+                Some((host.to_owned(), members.iter().cloned().collect::<Vec<_>>()))
             });
         if let Some((host, mut members)) = snapshot {
             members.push(self.identity.public_id());

@@ -672,7 +672,7 @@ impl ConnectionManager {
 
     /// Every verified cluster member related to `id`, from each roster that
     /// names it. Empty when `id` belongs to no known cluster.
-    fn cluster_member_ids(&self, id: &str) -> Vec<String> {
+    pub(super) fn cluster_member_ids(&self, id: &str) -> Vec<String> {
         let bare = id.trim_end_matches('=');
         let mut member_ids: Vec<String> = Vec::new();
         for (key, members) in &self.cluster_members {

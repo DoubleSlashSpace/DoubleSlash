@@ -963,9 +963,10 @@ async fn member_on_an_old_epoch_installs_the_keyers_current_one() {
     let mut sn = t.cm.test_add_supernode_session("SN-A");
     let keyer = identity_sorting_before(&t.identity.public_id());
     t.cm.test_set_room_members("SN-A", "default", &[keyer.public_id()]);
-    t.cm.test_mint_group_key("default");
-    t.cm.test_rotate_group_key("default");
-    assert_eq!(t.cm.test_group_key_epoch("default"), 1);
+    let slot = t.cm.test_key_slot("SN-A", "default");
+    t.cm.test_mint_group_key(&slot);
+    t.cm.test_rotate_group_key(&slot);
+    assert_eq!(t.cm.test_group_key_epoch(&slot), 1);
 
     let mut offer =
         crate::protocol::SignalingMessage::new(MessageType::SfuGroupKey, keyer.public_id());
@@ -982,7 +983,7 @@ async fn member_on_an_old_epoch_installs_the_keyers_current_one() {
     harness::sign(&keyer, &mut offer);
     t.cm.handle_inbound(offer).await;
 
-    assert_eq!(t.cm.test_group_key_epoch("default"), 5);
+    assert_eq!(t.cm.test_group_key_epoch(&slot), 5);
     let keyer_id = keyer.public_id();
     assert!(
         harness::drain_ws(&mut sn).iter().any(|m| {
@@ -2084,7 +2085,8 @@ async fn our_other_device_can_pull_a_file_we_posted() {
     let mut t = harness::test_cm();
     let mut sn = t.cm.test_add_supernode_session("SN-A");
     let me = t.identity.public_id();
-    t.cm.test_mint_group_key("default");
+    let slot = t.cm.test_key_slot("SN-A", "default");
+    t.cm.test_mint_group_key(&slot);
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("a.bin");
     std::fs::write(&src, vec![1u8; 64]).unwrap();

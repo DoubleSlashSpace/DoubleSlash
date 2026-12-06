@@ -90,8 +90,10 @@ impl ConnectionManager {
         }
 
         let encoded = if is_room {
+            // Keys for the voice room we are in, on that room's cluster.
+            let slot = self.voice_key_slot();
             let Some(plain) = crate::group_key::open_media_frame(
-                &self.group_keys,
+                &self.slot_keys(&slot),
                 crate::group_key::MediaKind::Video,
                 &conv_id,
                 &frame.sender,
@@ -102,8 +104,7 @@ impl ConnectionManager {
                 // A viewer that only watches is as invisible to the keyer as a
                 // listener that only listens; the frame's epoch is its way back.
                 if let Some(e) = crate::group_key::media_frame_epoch(&frame.sealed) {
-                    self.on_unopenable_room_frame(&conv_id, &frame.sender, e)
-                        .await;
+                    self.on_unopenable_room_frame(&slot, &frame.sender, e).await;
                 }
                 return;
             };
@@ -200,8 +201,9 @@ impl ConnectionManager {
         }
 
         let opus = if is_room {
+            let slot = self.voice_key_slot();
             let Some(plain) = crate::group_key::open_media_frame(
-                &self.group_keys,
+                &self.slot_keys(&slot),
                 crate::group_key::MediaKind::ContentAudio,
                 &conv_id,
                 &frame.sender,
@@ -210,8 +212,7 @@ impl ConnectionManager {
             ) else {
                 debug!("[{label}] could not open sealed frame; dropping");
                 if let Some(e) = crate::group_key::media_frame_epoch(&frame.payload) {
-                    self.on_unopenable_room_frame(&conv_id, &frame.sender, e)
-                        .await;
+                    self.on_unopenable_room_frame(&slot, &frame.sender, e).await;
                 }
                 return;
             };
