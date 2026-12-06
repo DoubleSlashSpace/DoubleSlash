@@ -3402,6 +3402,73 @@ mod network_handover {
         );
     }
 
+    /// The built-in room id is `default` on every cluster. Coming back to the
+    /// node the user is still voicing still confirms that room.
+    #[tokio::test]
+    async fn returning_to_the_same_default_room_still_rejoins() {
+        let mut t = harness::test_cm();
+        let mut ws = t.cm.test_add_supernode_session(NODE);
+        t.cm.test_set_room(NODE, "default");
+
+        t.cm.handle_network_changed();
+        t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            peer_id: NODE.to_owned(),
+        })
+        .await;
+        harness::drain_ws(&mut ws);
+        t.cm.handle_internal_event(InternalEvent::WsConnected {
+            peer_id: NODE.to_owned(),
+        })
+        .await;
+
+        let sent = harness::drain_ws(&mut ws);
+        assert_eq!(
+            t.cm.test_current_room(),
+            (NODE.to_owned(), "default".to_owned())
+        );
+        assert!(
+            sent.iter().any(|m| m.msg_type == MessageType::SfuJoin
+                && m.payload.get("room_id").and_then(|v| v.as_str()) == Some("default")),
+            "the same public room must be confirmed, got {:?}",
+            sent.iter().map(|m| &m.msg_type).collect::<Vec<_>>()
+        );
+    }
+
+    /// Switching to another cluster's public room while this node redials must
+    /// not be undone when it comes back. Both rooms are named `default`.
+    #[tokio::test]
+    async fn returning_to_one_clusters_default_does_not_pull_voice_off_another() {
+        let mut t = harness::test_cm();
+        let mut ws_a = t.cm.test_add_supernode_session(NODE);
+        let _ws_b = t.cm.test_add_supernode_session("SN-BBBB");
+        t.cm.test_set_room(NODE, "default");
+
+        t.cm.handle_network_changed();
+        t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            peer_id: NODE.to_owned(),
+        })
+        .await;
+        t.cm.test_set_room("SN-BBBB", "default");
+
+        harness::drain_ws(&mut ws_a);
+        t.cm.handle_internal_event(InternalEvent::WsConnected {
+            peer_id: NODE.to_owned(),
+        })
+        .await;
+
+        let sent = harness::drain_ws(&mut ws_a);
+        assert_eq!(
+            t.cm.test_current_room(),
+            ("SN-BBBB".to_owned(), "default".to_owned()),
+            "voice stays on the room the user joined"
+        );
+        assert!(
+            !sent.iter().any(|m| m.msg_type == MessageType::SfuJoin),
+            "must not rejoin the room the user left, got {:?}",
+            sent.iter().map(|m| &m.msg_type).collect::<Vec<_>>()
+        );
+    }
+
     /// Without a move, a dropped node is still a lost node: the room ends here
     /// and cluster failover takes over, as before.
     #[tokio::test]

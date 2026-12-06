@@ -377,7 +377,7 @@ needs a **full-screen intent** declaration for calling apps (`USE_FULL_SCREEN_IN
 by `CoreService`, so they continue when the activity and its ViewModel are
 destroyed while the session stays connected. Opening or muting a room cancels
 its notification and any pending alert; disconnecting clears all room alerts.
-Cluster copies are deduplicated. Messages received from our other devices alert
+Cluster copies are deduplicated. A notification stores the delivering supernode, and tapping it opens that cluster's room. The unread count stays keyed by room id. While a room is open, a `default` message is shown only when the event's supernode is in that room's cluster. Messages received from our other devices alert
 too; local sends do not. The Peers page pins our own row above the peers: it
 shows whether this device is online and how many other devices using the same
 identity are connected, and tapping it (**Message myself**) opens a dedicated

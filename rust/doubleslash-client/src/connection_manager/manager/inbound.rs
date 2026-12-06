@@ -982,6 +982,10 @@ impl ConnectionManager {
                     debug!("[room.chat.v1] public-room frame with no node to place it; dropping");
                     return;
                 };
+                // `slot_keys` yields nothing until a distributed key is installed,
+                // so a frame sealed under the deterministic epoch-0 fallback fails
+                // here and takes the recovery path. The sender's signature proves
+                // who sent it, not that they hold the room key.
                 let plaintext = epoch_u8.and_then(|e| {
                     crate::group_key::open_chat_body(
                         &self.slot_keys(&slot),

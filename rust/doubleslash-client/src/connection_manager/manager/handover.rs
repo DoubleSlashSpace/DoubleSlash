@@ -11,10 +11,12 @@
 //! short while after a move, that drop is a handover, not a loss: the voice
 //! room and every open relay connection are kept, so voice keeps flowing over
 //! the relay while signaling redials. When the room's node is back, the join
-//! is sent again in case the node let us go meanwhile, and a relay that has
-//! heard nothing from its node since the move is replaced. A node that does
-//! not come back in time is treated as lost, exactly as it would have been
-//! without the handover, so cluster failover still happens.
+//! is sent again only if the voice room is still that node and that room id
+//! (`default` is a different room on every cluster), in case the node let us
+//! go meanwhile. A relay that has heard nothing from its node since the move
+//! is replaced. A node that does not come back in time is treated as lost,
+//! exactly as it would have been without the handover, so cluster failover
+//! still happens.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -96,8 +98,8 @@ impl ConnectionManager {
     }
 
     /// `supernode_id`'s WebSocket is back. Replace its relay if that did not
-    /// follow the move, and send the voice room's join again if this node
-    /// hosts it.
+    /// follow the move, and send the voice room's join again when that room
+    /// is still this node and this room id.
     pub(super) async fn finish_network_handover_for(&mut self, supernode_id: &str) {
         let Some(handover) = self.network_handover.as_mut() else {
             return;
@@ -130,8 +132,17 @@ impl ConnectionManager {
         let Some((node, room_id)) = voice else {
             return;
         };
-        if self.current_room_id != room_id {
-            return; // Left the room while the node was away.
+        // Left this node's room, or moved to another cluster's copy of it,
+        // while it was away. `default` matches on every cluster, so the saved
+        // node has to match too, or this join would point the microphone back
+        // at the room the user left.
+        if !still_in_saved_room(
+            &self.current_supernode_id,
+            &self.current_room_id,
+            &node,
+            &room_id,
+        ) {
+            return;
         }
         info!(
             "[handover] node {} is back; confirming voice room {}",
@@ -202,5 +213,35 @@ impl ConnectionManager {
         self.current_room_id.clear();
         self.current_supernode_id.clear();
         self.maybe_failover_to_cluster(&node, &room_id).await;
+    }
+}
+
+/// The voice room is still the one `node` was hosting when its socket dropped.
+///
+/// Compared without base64 padding. An empty current node is not that room:
+/// the user left voice entirely.
+fn still_in_saved_room(current_node: &str, current_room: &str, node: &str, room: &str) -> bool {
+    let current_node = current_node.trim_end_matches('=');
+    let node = node.trim_end_matches('=');
+    !current_node.is_empty() && current_node == node && current_room == room
+}
+
+#[cfg(test)]
+mod tests {
+    use super::still_in_saved_room;
+
+    #[test]
+    fn another_clusters_default_is_not_the_saved_room() {
+        assert!(!still_in_saved_room(
+            "node-b", "default", "node-a", "default"
+        ));
+        assert!(still_in_saved_room(
+            "node-a=", "default", "node-a", "default"
+        ));
+        assert!(!still_in_saved_room("", "default", "node-a", "default"));
+        assert!(!still_in_saved_room(
+            "node-a", "room-1", "node-a", "default"
+        ));
+        assert!(still_in_saved_room("node-a", "room-1", "node-a", "room-1"));
     }
 }

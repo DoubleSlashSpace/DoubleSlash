@@ -193,6 +193,46 @@ class MemberListTest {
     }
 
     @Test
+    fun `a default message matches its cluster including a sibling`() {
+        val ours = Room(
+            roomId = "default",
+            supernodeId = "nodeA",
+            cluster = listOf("nodeA", "nodeA2"),
+        )
+        assertTrue(isRoomEvent(ours, "default", "nodeA2"))
+        assertTrue(isRoomEvent(ours, "default", "nodeA="))
+        assertFalse(isRoomEvent(ours, "default", "nodeB"))
+        assertFalse(isRoomEvent(ours, "default", ""))
+        assertTrue(isRoomEvent(ours.copy(roomId = "room-x"), "room-x", "nodeB"))
+        assertFalse(isRoomEvent(ours, "other", "nodeA"))
+    }
+
+    @Test
+    fun `an alert opens the cluster that delivered it`() {
+        val a = Room(
+            roomId = "default",
+            roomName = "A",
+            supernodeId = "nodeA",
+            cluster = listOf("nodeA", "nodeA2="),
+        )
+        val b = Room(
+            roomId = "default",
+            roomName = "B",
+            supernodeId = "nodeB",
+            nodeId = "nodeB",
+            cluster = listOf("nodeB", "nodeB2"),
+        )
+        val rooms = listOf(a, b)
+        assertEquals("B", roomForAlert(rooms, "default", "nodeB2")?.roomName)
+        assertEquals("A", roomForAlert(rooms, "default", "nodeA=")?.roomName)
+        assertNull(roomForAlert(rooms, "default", "nodeC"))
+        assertEquals("A", roomForAlert(listOf(a), "default", "")?.roomName)
+        assertNull(roomForAlert(rooms, "default", ""))
+        val unique = Room(roomId = "room-x", supernodeId = "nodeA")
+        assertEquals(unique, roomForAlert(listOf(unique, b), "room-x", "elsewhere"))
+    }
+
+    @Test
     fun `a stranger is not trusted whatever the padding`() {
         assertNull(state.trustedPeer("U3RyYW5nZXI="))
         assertNull(state.trustedPeer("U3RyYW5nZXI"))

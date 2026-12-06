@@ -43,7 +43,8 @@ object RoomMessageNotifier {
         }
         val core = DoubleSlashCore.get(app)
         val rooms = core.command("room.list").decodeList<Room>(core, "rooms")
-        val room = rooms.firstOrNull { it.roomId == roomId }
+        val origin = event.stringOrEmpty("supernode_id")
+        val room = roomForAlert(rooms, roomId, origin)
         // Metadata reads suspend. Opening/muting the room invalidates the
         // ticket; foreground and preferences are checked again before posting.
         val count = delivery.finish(roomId, ticket, core.isRunning && roomAlertEligible(
@@ -54,7 +55,7 @@ object RoomMessageNotifier {
         show(
             app,
             roomId,
-            room?.supernodeId ?: event.stringOrEmpty("supernode_id"),
+            origin.ifBlank { room?.supernodeId.orEmpty() },
             room?.roomName ?: "Room",
             event.stringOrEmpty("sender_handle"),
             event.stringOrEmpty("body"),

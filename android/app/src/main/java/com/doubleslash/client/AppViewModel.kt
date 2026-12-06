@@ -434,6 +434,35 @@ internal fun VoiceRoom?.isVoiceOf(room: Room): Boolean =
     this != null && roomId == room.roomId && supernodeId.trimEnd('=') in room.rosterScope
 
 /**
+ * Whether [room] is the room an event names.
+ *
+ * Room ids are unique except the built-in `default`, which every cluster
+ * hosts. A `default` event matches only when its supernode is in this room's
+ * cluster, so a sibling-delivered frame still belongs here and another
+ * cluster's public room does not. Any other room matches on id alone.
+ */
+internal fun isRoomEvent(room: Room, roomId: String, supernodeId: String): Boolean {
+    if (room.roomId != roomId) return false
+    if (roomId != "default") return true
+    val host = supernodeId.trimEnd('=')
+    return host.isNotEmpty() && host in room.rosterScope
+}
+
+/**
+ * The listed room a notification should open.
+ *
+ * [supernodeId] is the node that delivered the message. For `default` it
+ * selects that cluster's copy, including a sibling of the row. An origin that
+ * matches no listed room is left unresolved. With no origin, a single listed
+ * room of that id is unambiguous.
+ */
+internal fun roomForAlert(rooms: List<Room>, roomId: String, supernodeId: String): Room? {
+    rooms.firstOrNull { isRoomEvent(it, roomId, supernodeId) }?.let { return it }
+    if (roomId == "default" && supernodeId.isNotBlank()) return null
+    return rooms.filter { it.roomId == roomId }.singleOrNull()
+}
+
+/**
  * Key for one node's roster of [roomId].
  *
  * A padded and an unpadded supernode id are the same node. Room ids are hex
@@ -928,6 +957,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A room-alert notification tapped before the room list was loaded. */
     private var pendingAlertRoomId: String? = null
+
+    /** The supernode that delivered [pendingAlertRoomId], when the tap named one. */
+    private var pendingAlertSupernodeId: String = ""
 
     private val _state = MutableStateFlow(AppState())
     val state: StateFlow<AppState> = _state.asStateFlow()
@@ -2303,6 +2335,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val roomId = intent.getStringExtra(RoomMessageNotifier.EXTRA_ROOM_ID).orEmpty()
         if (roomId.isEmpty()) return
         pendingAlertRoomId = roomId
+        pendingAlertSupernodeId =
+            intent.getStringExtra(RoomMessageNotifier.EXTRA_SUPERNODE_ID).orEmpty()
         RoomMessageNotifier.cancel(getApplication(), roomId)
         openPendingAlertRoom()
     }
@@ -2311,8 +2345,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val roomId = pendingAlertRoomId ?: return
         val screen = _state.value.screen
         if (screen is Screen.Unlock || screen is Screen.Terms) return
-        val room = _state.value.rooms.firstOrNull { it.roomId == roomId } ?: return
+        val room = roomForAlert(_state.value.rooms, roomId, pendingAlertSupernodeId) ?: return
         pendingAlertRoomId = null
+        pendingAlertSupernodeId = ""
         openRoom(room)
     }
 
@@ -2739,18 +2774,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * True when an event belongs to the room currently on screen.
      *
-     * Matched on `room_id` alone, deliberately. Room frames ride whichever
-     * multi-homed cluster session wins the race, so the `supernode_id` on the
-     * event is usually a roster-learned sibling rather than the node the room
-     * is listed against. Comparing it would drop every sibling-delivered
-     * message — which looks exactly like "I can send but never receive".
-     * Room ids are unique across the cluster; the core's own
-     * `list_for_cluster_members` dedupes on `room_id` alone for the same
-     * reason.
+     * A sibling of the room's cluster can deliver the frame, so a `default`
+     * event matches when its supernode is in the open room's cluster. Another
+     * cluster's public room uses the same id and must not match. Any other
+     * room id is unique and matches on that id alone.
      */
     private fun isOpenRoom(event: JsonObject): Boolean {
         val room = (_state.value.screen as? Screen.RoomChat)?.room ?: return false
-        return event.stringOrEmpty("room_id") == room.roomId
+        return isRoomEvent(
+            room,
+            event.stringOrEmpty("room_id"),
+            event.stringOrEmpty("supernode_id"),
+        )
     }
 
     fun acceptInvite(url: String) = viewModelScope.launch {
@@ -3370,8 +3405,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // The cluster presents as one supernode, so a failover is a
                 // move rather than a leave: re-point the open room at the
                 // sibling that took it over instead of tearing the view down.
+                // Another cluster's `default` is a different room.
                 val open = (_state.value.screen as? Screen.RoomChat)?.room ?: return@onCoreEvent
-                if (event.stringOrEmpty("room_id") != open.roomId) return@onCoreEvent
+                if (!isOpenRoom(event)) return@onCoreEvent
                 val moved = open.copy(supernodeId = event.stringOrEmpty("supernode_id"))
                 _state.update {
                     it.copy(screen = Screen.RoomChat(moved), notice = "Room moved to another node")

@@ -10,7 +10,7 @@ use crate::group_key::GroupKeySource;
 use crate::protocol::{MessageType, SignalingMessage};
 
 use super::super::events::ConnectionEvent;
-use super::room_scope::slot_label;
+use super::room_scope::{slot_label, DEFAULT_ROOM};
 use super::ConnectionManager;
 
 use crate::connection_fallback::{DirectFallbackCoordinator, PendingFallback};
@@ -1362,11 +1362,36 @@ impl ConnectionManager {
             .unwrap_or_else(|| supernode_id.to_owned())
     }
 
+    /// Whether a join of `room_id` through `supernode_id` is the voice room we
+    /// are already in, so its route may become the microphone's destination.
+    ///
+    /// Any room id but [`DEFAULT_ROOM`] names one room on any host, and a
+    /// cluster failover rewrites that room's route. `default` is a different
+    /// room on every cluster, so a join adopts the route only for this node
+    /// or a verified sibling of the node we are already voicing.
+    fn join_keeps_voice_host(&self, supernode_id: &str, room_id: &str) -> bool {
+        let current = self.current_supernode_id.trim_end_matches('=');
+        let target = supernode_id.trim_end_matches('=');
+        if !current.is_empty() && current == target {
+            return true;
+        }
+        if room_id != DEFAULT_ROOM {
+            return true;
+        }
+        self.cluster_member_ids(&self.current_supernode_id)
+            .iter()
+            .any(|id| id.trim_end_matches('=') == target)
+    }
+
     pub(super) async fn send_room_join(&mut self, supernode_id: &str, room_id: &str) {
         let route = self.live_room_route(supernode_id);
-        // Keep the manager's voice/room host aligned with the node that will
-        // process the join (sidebar still keys rooms under the cluster rep).
-        if self.current_room_id == room_id || self.current_room_id.is_empty() {
+        // Keep the microphone on the node that will process this join when it
+        // is the room we are already in. A join for another cluster's
+        // `default` must not retarget it: that id is shared, and the rooms
+        // are not. Sidebar rows stay keyed under the cluster representative.
+        let in_this_room =
+            self.current_room_id == room_id && self.join_keeps_voice_host(supernode_id, room_id);
+        if self.current_room_id.is_empty() || in_this_room {
             self.current_supernode_id = route.clone();
             self.current_room_id = room_id.to_owned();
         }
@@ -2980,6 +3005,62 @@ mod tests {
         member.manager.retry_group_key_requests().await;
         assert!(member.outgoing.try_recv().is_err());
         assert!(!member.manager.group_key_requests.contains_key(ROOM));
+    }
+
+    #[tokio::test]
+    async fn a_join_for_another_clusters_default_leaves_the_microphone_where_it_is() {
+        let mut here = client(Arc::new(Identity::generate()));
+        let _other = here.manager.test_add_supernode_session("other");
+        here.manager.test_set_room("other", "default");
+        here.manager.send_room_join(HOST, "default").await;
+        assert_eq!(
+            here.manager.test_current_room(),
+            ("other".to_owned(), "default".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_for_this_nodes_default_keeps_the_microphone_here() {
+        let mut here = client(Arc::new(Identity::generate()));
+        here.manager.test_set_room("host=", "default");
+        here.manager.send_room_join(HOST, "default").await;
+        assert_eq!(
+            here.manager.test_current_room(),
+            (HOST.to_owned(), "default".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_for_a_sibling_of_this_clusters_default_follows_the_route() {
+        let mut here = client(Arc::new(Identity::generate()));
+        let _sibling = here.manager.test_add_supernode_session("sibling");
+        here.manager.record_cluster_members(
+            HOST,
+            &[crate::cluster::ClusterMember {
+                identity_pub: "sibling".to_owned(),
+                relay_addr: "127.0.0.1:1".to_owned(),
+                cluster_addr: None,
+                ws_addr: None,
+            }],
+        );
+        here.manager.test_set_room(HOST, "default");
+        here.manager.send_room_join("sibling", "default").await;
+        assert_eq!(
+            here.manager.test_current_room(),
+            ("sibling".to_owned(), "default".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_join_for_the_same_unique_room_on_another_node_follows_the_route() {
+        let mut here = client(Arc::new(Identity::generate()));
+        let _other = here.manager.test_add_supernode_session("other");
+        here.manager.test_set_room("other", "room-x");
+        here.manager.send_room_join(HOST, "room-x").await;
+        assert_eq!(
+            here.manager.test_current_room(),
+            (HOST.to_owned(), "room-x".to_owned())
+        );
     }
 }
 

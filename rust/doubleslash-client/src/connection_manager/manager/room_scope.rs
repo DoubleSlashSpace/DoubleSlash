@@ -72,8 +72,12 @@ fn bare(id: &str) -> &str {
 /// The frame codecs bind the room id they are given into the AAD, and that has
 /// to stay the room id every member uses, so the codecs are handed this view:
 /// their room id goes into the AAD while the keys come from the slot. With no
-/// real key in the slot it falls through to the room id, which keeps the
-/// deterministic epoch-0 fallback the room id's, as it always was.
+/// real key installed for the slot, [`GroupKeySource::epoch_key`] returns
+/// nothing. The deterministic epoch-0 fallback stays on [`SenderKeysGroup`]
+/// and must not reach a live receive path: a signature proves who sent the
+/// frame, not that they hold the distributed room key. A frame that arrives
+/// before a key is installed fails to open and goes through
+/// `on_unopenable_room_frame`.
 pub struct SlotKeys<'a> {
     keys: &'a SenderKeysGroup,
     slot: &'a str,
@@ -88,11 +92,11 @@ impl GroupKeySource for SlotKeys<'_> {
         }
     }
 
-    fn epoch_key(&self, conv_id: &str, epoch: u8) -> Option<[u8; 32]> {
+    fn epoch_key(&self, _conv_id: &str, epoch: u8) -> Option<[u8; 32]> {
         if self.keys.has_real_key(self.slot) {
             self.keys.epoch_key(self.slot, epoch)
         } else {
-            self.keys.epoch_key(conv_id, epoch)
+            None
         }
     }
 }
@@ -412,7 +416,7 @@ mod slot_tests {
     struct Client {
         manager: ConnectionManager,
         outboxes: HashMap<String, mpsc::Receiver<Message>>,
-        _events: mpsc::Receiver<ConnectionEvent>,
+        events: mpsc::Receiver<ConnectionEvent>,
         _profile: tempfile::TempDir,
     }
 
@@ -433,7 +437,7 @@ mod slot_tests {
             Self {
                 manager,
                 outboxes,
-                _events: events,
+                events,
                 _profile: profile,
             }
         }
@@ -766,6 +770,126 @@ mod slot_tests {
         assert_eq!(
             me.manager.inbound_key_slot(Some(NODE_B), DEFAULT_ROOM),
             Some(me.slot(NODE_B))
+        );
+    }
+
+    fn signed_by(identity: &Identity, message: &mut SignalingMessage) {
+        use base64::Engine;
+        let sig = identity.sign(&message.canonical_bytes().unwrap());
+        message.signature = Some(base64::engine::general_purpose::URL_SAFE.encode(sig));
+    }
+
+    fn take_events(client: &mut Client) -> Vec<ConnectionEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = client.events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    fn take_signals(client: &mut Client, node: &str) -> Vec<SignalingMessage> {
+        let outbox = client.outboxes.get_mut(node).unwrap();
+        let mut out = Vec::new();
+        while let Ok(Message::Text(raw)) = outbox.try_recv() {
+            let message = SignalingMessage::from_json(&raw).unwrap();
+            if message.msg_type == MessageType::EncryptedSignal {
+                out.push(message);
+            }
+        }
+        out
+    }
+
+    /// A frame sealed under the deterministic epoch-0 key opens with
+    /// `SenderKeysGroup` and must not be accepted as room content. The member
+    /// holds no distributed key, so the frame is unopenable and the member
+    /// asks the elected keyer.
+    #[tokio::test]
+    async fn a_fallback_sealed_frame_is_not_room_content_and_asks_for_a_key() {
+        let ids = ordered();
+        let sender = ids[0].clone();
+        let sender_pub = sender.public_id();
+        let mut us = Client::new(ids[1].clone(), &[NODE_A]);
+        let me = us.id();
+        set_members(&mut us, NODE_A, &[sender_pub.clone(), me]);
+        let slot = us.slot(NODE_A);
+
+        let fallback = crate::group_key::SenderKeysGroup::new();
+        assert!(
+            GroupKeySource::epoch_key(&fallback, DEFAULT_ROOM, 0).is_some(),
+            "the low-level fallback still exists"
+        );
+        assert!(
+            GroupKeySource::epoch_key(&us.manager.slot_keys(&slot), DEFAULT_ROOM, 0).is_none(),
+            "a live receive path must not see it before a key is installed"
+        );
+
+        let (epoch, sealed) =
+            crate::group_key::seal_chat_body(&fallback, DEFAULT_ROOM, &sender_pub, "m1", b"secret")
+                .expect("fallback seals epoch 0");
+        assert_eq!(epoch, 0);
+        assert!(crate::group_key::open_chat_body(
+            &fallback,
+            DEFAULT_ROOM,
+            &sender_pub,
+            "m1",
+            epoch,
+            &sealed,
+        )
+        .is_some());
+
+        let mut chat = SignalingMessage::new(MessageType::SfuChat, sender_pub.clone());
+        chat.payload
+            .insert("room_id".into(), Value::String(DEFAULT_ROOM.into()));
+        chat.payload
+            .insert("message_id".into(), Value::String("m1".into()));
+        chat.payload.insert("e2e".into(), Value::Bool(true));
+        chat.payload
+            .insert("epoch".into(), Value::Number(u64::from(epoch).into()));
+        chat.payload.insert(
+            "body".into(),
+            Value::String(crate::crypto::b64url_encode(&sealed)),
+        );
+        signed_by(&sender, &mut chat);
+
+        take_events(&mut us);
+        take_signals(&mut us, NODE_A);
+        us.manager
+            .handle_inbound_from_supernode(NODE_A.to_owned(), chat)
+            .await;
+        assert!(
+            !take_events(&mut us)
+                .iter()
+                .any(|event| matches!(event, ConnectionEvent::RoomChatMessage { .. })),
+            "a fallback-sealed body is not room chat"
+        );
+        let asked = take_signals(&mut us, NODE_A);
+        assert_eq!(asked.len(), 1, "one key request");
+        assert_eq!(asked[0].target.as_deref(), Some(sender_pub.as_str()));
+
+        let voice =
+            crate::group_key::seal_voice_frame(&fallback, DEFAULT_ROOM, &sender_pub, 1, b"opus")
+                .expect("fallback seals voice");
+        let mut audio = SignalingMessage::new(MessageType::SfuAudio, sender_pub.clone());
+        audio.payload.insert(
+            "audio".into(),
+            Value::String(crate::crypto::b64url_encode(&voice)),
+        );
+        audio.payload.insert("e2e".into(), Value::Bool(true));
+        audio
+            .payload
+            .insert("room_id".into(), Value::String(DEFAULT_ROOM.into()));
+        audio
+            .payload
+            .insert("seq".into(), Value::Number(1u64.into()));
+        signed_by(&sender, &mut audio);
+        us.manager
+            .handle_inbound_from_supernode(NODE_A.to_owned(), audio)
+            .await;
+        assert!(
+            !take_events(&mut us)
+                .iter()
+                .any(|event| matches!(event, ConnectionEvent::SfuAudioReceived { .. })),
+            "a fallback-sealed voice frame is not room audio"
         );
     }
 }
