@@ -800,30 +800,32 @@ impl ConnectionManager {
                 if !self.record_room_devices(&msg.sender, &room_id, msg.payload.get("devices")) {
                     return;
                 }
-                // Confirmed on *some* member — any `room_absent` retries still
-                // in flight for this room (this node or a failover sibling) are
-                // moot now; drop them so the retry timer doesn't keep sending
-                // redundant joins (and eventually a bogus give-up rejection)
-                // after we're already in.
-                self.pending_room_join_retries
-                    .retain(|(_, r), _| r != &room_id);
-                // If a cluster failover fan-out is awaiting confirmation for this
-                // room, the sibling that answered is the one that still holds it
-                // — promote it to the current supernode (correcting the
-                // optimistic guess made when the joins were sent). Only the first
-                // responder wins; later acks fall through as normal updates.
-                if self.failover_pending_room.as_deref() == Some(room_id.as_str()) {
+                // A roster confirms a failover only when this sender was asked
+                // to take the room over. Every cluster hosts `default`, so a
+                // roster for that id from any other node is not a confirmation.
+                let confirms = self.failover_confirmed_by(&room_id, &msg.sender);
+                if confirms {
+                    let asked = std::mem::take(&mut self.failover_confirm_from);
+                    // Retries for the nodes we asked are moot. Another cluster's
+                    // retries for the same room id are a different room.
+                    self.pending_room_join_retries.retain(|(node, r), _| {
+                        !(r == &room_id
+                            && (Self::same_node(node, &msg.sender)
+                                || Self::confirm_set_has(&asked, node)))
+                    });
                     self.failover_pending_room = None;
                     self.current_supernode_id = msg.sender.clone();
                     self.current_room_id = room_id.clone();
-                    // The room is confirmed resumed here, so disarm every pending
-                    // rejoin for it — including the one for the node we failed
-                    // over *from*. Otherwise, when that node restarts (fresh and
+                    // The room is confirmed resumed here, so disarm rejoins for
+                    // the nodes we asked — including the one we failed over
+                    // *from*. Otherwise, when that node restarts (fresh and
                     // roomless until roster gossip refills it), the reconnect
-                    // handler would blindly rejoin the room there and adopt it as
-                    // current; the fresh node silently denies (`room_absent`),
-                    // stranding a client that was already working on this sibling.
-                    self.pending_failover_rejoin.retain(|_, r| *r != room_id);
+                    // handler would rejoin the room there and adopt it as
+                    // current; the fresh node denies (`room_absent`), stranding
+                    // a client that was already working on this sibling.
+                    // Rejoins for another cluster's copy of this room id stay.
+                    self.pending_failover_rejoin
+                        .retain(|node, r| !(r == &room_id && Self::confirm_set_has(&asked, node)));
                     info!(
                         "Cluster failover: room resumed on sibling {}",
                         &msg.sender[..12.min(msg.sender.len())]
@@ -844,6 +846,13 @@ impl ConnectionManager {
                     // forwarding every sender, so failing over silently undoes
                     // the saving until the UI next happens to change a tile.
                     self.resend_video_subscriptions().await;
+                } else {
+                    // This roster did not confirm a failover. Drop only this
+                    // sender's retries for the room: another cluster's
+                    // `default` must not cancel the ones still in flight.
+                    self.pending_room_join_retries.retain(|(node, r), _| {
+                        !(r == &room_id && Self::same_node(node, &msg.sender))
+                    });
                 }
                 // Reconcile the room group key against the authoritative key
                 // group (participants + subscribers) so text-only members are
@@ -1615,19 +1624,26 @@ impl ConnectionManager {
                     room_id,
                     reason
                 );
-                // Drop optimistic current-room pointer so send_room_audio stops.
+                // A denial ends a failover only when this node was asked to
+                // take the room over. Another cluster's `default` uses the
+                // same room id and must not cancel the fan-out.
+                let asked = self.failover_confirmed_by(&room_id, &supernode_id);
+                // Drop the optimistic voice pointer when the denial is for the
+                // host we are actually on. An empty host is the cold-failover
+                // wait, and only an asked node may end that wait.
+                let host_is_sender = Self::same_node(&self.current_supernode_id, &supernode_id);
                 if self.current_room_id == room_id
-                    && (self.current_supernode_id == supernode_id
-                        || self.current_supernode_id.is_empty())
+                    && (host_is_sender || (self.current_supernode_id.is_empty() && asked))
                 {
                     self.current_room_id.clear();
                     self.current_supernode_id.clear();
                 }
                 let _ = self.take_pending_private_room_join(&supernode_id, &room_id);
-                // Failover fan-out may leave cold rejoins armed; clear any
-                // pending rejoin for this room so we don't thrash denied nodes.
-                self.pending_failover_rejoin.retain(|_, r| *r != room_id);
-                if self.failover_pending_room.as_deref() == Some(room_id.as_str()) {
+                if asked {
+                    let asked_nodes = std::mem::take(&mut self.failover_confirm_from);
+                    self.pending_failover_rejoin.retain(|node, r| {
+                        !(r == &room_id && Self::confirm_set_has(&asked_nodes, node))
+                    });
                     self.failover_pending_room = None;
                 }
                 // `room_absent` usually just means this member hasn't received
@@ -2536,7 +2552,7 @@ impl ConnectionManager {
         // decides, and only then does `accept_room_file` send an
         // SfuFileRequest. Auto-accepting here meant every member downloaded
         // every file, which does not scale to a 250 MB video.
-        self.dispatch_room_transfer_events(evs, supernode_id, &room_id)
+        self.dispatch_room_transfer_events(evs, supernode_id, &room_id, "")
             .await;
     }
 
@@ -2584,7 +2600,7 @@ impl ConnectionManager {
         origin_peer: &str,
     ) {
         let evs = self.room_file_mgr.accept_transfer_locally(transfer_id);
-        self.dispatch_room_transfer_events(evs, supernode_id, room_id)
+        self.dispatch_room_transfer_events(evs, supernode_id, room_id, "")
             .await;
         self.send_room_file_request(supernode_id, room_id, transfer_id, origin_peer, None)
             .await;
@@ -2760,13 +2776,15 @@ impl ConnectionManager {
             &msg.sender[..8.min(msg.sender.len())],
             &tid[..8.min(tid.len())]
         );
-        let evs = self.room_file_mgr.start_stream_from(
+        let evs = self.room_file_mgr.start_room_pull(
             &tid,
             &msg.sender,
             resume_from,
             ROOM_FILE_CHUNK_BUDGET,
+            &room_id,
+            supernode_id,
         );
-        self.dispatch_room_transfer_events(evs, supernode_id, &room_id)
+        self.dispatch_room_transfer_events(evs, supernode_id, &room_id, &msg.sender)
             .await;
     }
 
@@ -2936,7 +2954,7 @@ impl ConnectionManager {
         // two allocations and two codec passes per chunk, ~4 000 of them for a
         // 250 MB file.
         let evs = self.room_file_mgr.on_chunk_bytes_received(&tid, idx, plain);
-        self.dispatch_room_transfer_events(evs, "", "").await;
+        self.dispatch_room_transfer_events(evs, "", "", "").await;
     }
 
     pub(super) async fn handle_sfu_file_complete(&mut self, msg: &SignalingMessage) {
@@ -2947,7 +2965,7 @@ impl ConnectionManager {
             .unwrap_or("")
             .to_owned();
         let evs = self.room_file_mgr.on_complete_received(&tid);
-        self.dispatch_room_transfer_events(evs, "", "").await;
+        self.dispatch_room_transfer_events(evs, "", "", "").await;
     }
 
     /// Dispatch a batch of [`TransferEvent`]s, routing outbound messages and
@@ -3099,6 +3117,7 @@ impl ConnectionManager {
         events: Vec<TransferEvent>,
         supernode_id: &str,
         room_id: &str,
+        requester: &str,
     ) {
         let mut hold_file_data = false;
         let mut unsent_chunks: HashMap<String, usize> = HashMap::new();
@@ -3218,7 +3237,11 @@ impl ConnectionManager {
                         }
                     } else if is_complete {
                         if sent {
-                            self.room_file_mgr.mark_outbound_complete(&tid);
+                            if requester.is_empty() {
+                                self.room_file_mgr.mark_outbound_complete(&tid);
+                            } else {
+                                self.room_file_mgr.mark_pull_complete(&tid, requester);
+                            }
                         } else if !tid.is_empty() {
                             stalled.insert(tid);
                         }
@@ -3310,21 +3333,41 @@ impl ConnectionManager {
                 }
             }
         }
-        for (tid, n) in unsent_chunks {
-            if n > 0 {
-                self.room_file_mgr.unsend_chunks(&tid, n);
+        if requester.is_empty() {
+            for (tid, n) in unsent_chunks {
+                if n > 0 {
+                    self.room_file_mgr.unsend_chunks(&tid, n);
+                }
             }
-        }
-        for tid in progressed.difference(&stalled) {
-            self.room_file_mgr.note_send_progress(tid);
-        }
-        for tid in stalled {
-            if let Some(reason) = self.room_file_mgr.note_send_stalled(&tid) {
-                self.emit_event(ConnectionEvent::FileFailed {
-                    transfer_id: tid,
-                    reason,
-                    retryable: false,
-                });
+            for tid in progressed.difference(&stalled) {
+                self.room_file_mgr.note_send_progress(tid);
+            }
+            for tid in stalled {
+                if let Some(reason) = self.room_file_mgr.note_send_stalled(&tid) {
+                    self.emit_event(ConnectionEvent::FileFailed {
+                        transfer_id: tid,
+                        reason,
+                        retryable: false,
+                    });
+                }
+            }
+        } else {
+            for (tid, n) in unsent_chunks {
+                if n > 0 {
+                    self.room_file_mgr.unsend_pull(&tid, requester, n);
+                }
+            }
+            for tid in progressed.difference(&stalled) {
+                self.room_file_mgr.note_pull_progress(tid, requester);
+            }
+            for tid in stalled {
+                if let Some(reason) = self.room_file_mgr.note_pull_stalled(&tid, requester) {
+                    self.emit_event(ConnectionEvent::FileFailed {
+                        transfer_id: tid,
+                        reason,
+                        retryable: false,
+                    });
+                }
             }
         }
     }

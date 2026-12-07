@@ -449,6 +449,51 @@ internal fun isRoomEvent(room: Room, roomId: String, supernodeId: String): Boole
 }
 
 /**
+ * The room list's current copy of [open].
+ *
+ * The room screen keeps the [Room] it captured when it opened. A later
+ * `room.list` can learn a sibling that copy never had. The key is the host
+ * and the room id, so a different cluster's `default` stays a different room.
+ */
+internal fun resolveOpenRoom(open: Room, rooms: List<Room>): Room =
+    rooms.firstOrNull { it.key == open.key } ?: open
+
+/** [isRoomEvent] against the latest listed copy of the open room. */
+internal fun eventMatchesOpenRoom(
+    open: Room,
+    rooms: List<Room>,
+    roomId: String,
+    supernodeId: String,
+): Boolean = isRoomEvent(resolveOpenRoom(open, rooms), roomId, supernodeId)
+
+/**
+ * Rooms after a `cluster_members` event.
+ *
+ * [members] are the reporting node's siblings and omit [supernodeId]. A room
+ * gains those ids when its cluster already names the reporting node or one of
+ * the siblings. Every id the room already listed stays, including the host.
+ * Rooms of another cluster stay as they are.
+ */
+internal fun roomsWithClusterMembers(
+    rooms: List<Room>,
+    supernodeId: String,
+    members: List<String>,
+): List<Room> {
+    if (supernodeId.isBlank()) return rooms
+    val learned = (listOf(supernodeId) + members).filter { it.isNotBlank() }
+    val learnedBare = learned.mapTo(HashSet()) { it.trimEnd('=') }
+    return rooms.map { room ->
+        if (room.rosterScope.none { it in learnedBare }) {
+            room
+        } else {
+            val have = room.cluster.mapTo(HashSet()) { it.trimEnd('=') }
+            val extra = learned.filter { it.trimEnd('=') !in have }
+            if (extra.isEmpty()) room else room.copy(cluster = room.cluster + extra)
+        }
+    }
+}
+
+/**
  * The listed room a notification should open.
  *
  * [supernodeId] is the node that delivered the message. For `default` it
@@ -1940,7 +1985,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val reply = core.command("room.list")
         if (!reply.ok) return@launch
         val nodes = reply.decodeList<RoomNodeInfo>(core, "nodes")
-        _state.update { it.copy(rooms = reply.decodeList<Room>(core, "rooms"), roomNodes = nodes) }
+        val rooms = reply.decodeList<Room>(core, "rooms")
+        _state.update { state ->
+            val screen = when (val open = state.screen) {
+                is Screen.RoomChat -> {
+                    val fresh = resolveOpenRoom(open.room, rooms)
+                    if (fresh != open.room) Screen.RoomChat(fresh) else open
+                }
+                else -> state.screen
+            }
+            state.copy(rooms = rooms, roomNodes = nodes, screen = screen)
+        }
         // Each node row draws its avatar.
         refreshAvatars(nodes.map { it.peerId.ifBlank { it.nodeId } })
         openPendingAlertRoom()
@@ -2781,8 +2836,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun isOpenRoom(event: JsonObject): Boolean {
         val room = (_state.value.screen as? Screen.RoomChat)?.room ?: return false
-        return isRoomEvent(
+        return eventMatchesOpenRoom(
             room,
+            _state.value.rooms,
             event.stringOrEmpty("room_id"),
             event.stringOrEmpty("supernode_id"),
         )
@@ -3189,6 +3245,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             // `room_list`: a supernode listed its rooms, now saved by the core.
             "room_created", "room_invite_ready", "room_list" -> refreshRooms()
+
+            // A node named its siblings. The session already stored the roster,
+            // so `room.list` will group it. Union it into the open room first:
+            // the next frame can arrive before that command returns. The event
+            // lists siblings and omits the reporting node.
+            "cluster_members" -> {
+                val host = event.stringOrEmpty("supernode_id")
+                val members = event.stringList("members")
+                _state.update { state ->
+                    val rooms = roomsWithClusterMembers(state.rooms, host, members)
+                    val screen = when (val open = state.screen) {
+                        is Screen.RoomChat -> {
+                            val fresh = resolveOpenRoom(open.room, rooms)
+                            if (fresh != open.room) Screen.RoomChat(fresh) else open
+                        }
+                        else -> state.screen
+                    }
+                    state.copy(rooms = rooms, screen = screen)
+                }
+                refreshRooms()
+            }
 
             // Our own offers echo back as events too; only an inbound one is
             // a question for the user.

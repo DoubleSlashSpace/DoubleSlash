@@ -243,6 +243,30 @@ pub struct OutboundTransfer {
     pub stalled_since: Option<f64>,
     /// Earliest time the pump should touch this stream again.
     pub retry_after: f64,
+    /// Room downloads in flight, keyed by the requesting member.
+    ///
+    /// Empty for a 1:1 send, which keeps using [`Self::chunks_sent`] and
+    /// [`Self::to`]. Each pull remembers the room and the host that received
+    /// its request, so a later slice does not follow the sender's voice host.
+    pulls: HashMap<String, RoomPull>,
+    /// Host the offer was advertised on. Empty until [`FileTransferManager::remember_room_host`].
+    supernode_id: String,
+}
+
+/// One member's download of a room offer.
+///
+/// The offer used to keep a single recipient and a single chunk cursor, so a
+/// second request restarted the first member's stream and later chunks left
+/// the host that had accepted the download.
+struct RoomPull {
+    chunks_sent: usize,
+    room_id: String,
+    supernode_id: String,
+    state: TransferState,
+    last_progress_at: f64,
+    stall_count: u32,
+    stalled_since: Option<f64>,
+    retry_after: f64,
 }
 
 impl OutboundTransfer {
@@ -778,9 +802,25 @@ impl FileTransferManager {
             if matches(&transfer.peer_id) {
                 transfer.state = TransferState::Cancelled;
                 cancelled.push(id.clone());
-            } else if !transfer.to.is_empty() && matches(&transfer.to) {
-                transfer.to.clear();
-                transfer.state = TransferState::Pending;
+            } else {
+                let before = transfer.pulls.len();
+                transfer.pulls.retain(|requester, _| !matches(requester));
+                let removed_pull = transfer.pulls.len() != before;
+                if !transfer.to.is_empty() && matches(&transfer.to) {
+                    transfer.to.clear();
+                    if transfer.pulls.is_empty() {
+                        transfer.state = TransferState::Pending;
+                    }
+                } else if removed_pull
+                    && !transfer
+                        .pulls
+                        .values()
+                        .any(|pull| pull.state == TransferState::Transferring)
+                {
+                    // No live download remains. The offer stays answerable.
+                    transfer.state = TransferState::Pending;
+                    transfer.finished_at = None;
+                }
             }
         }
         cancelled
@@ -948,6 +988,70 @@ impl FileTransferManager {
         Self::restart_outbound(xfer, requester, from_chunk, budget)
     }
 
+    /// Start or restart one member's download of a room offer.
+    ///
+    /// Other members' cursors are left where they are. `supernode_id` is the
+    /// host that delivered the request, and every later slice for this member
+    /// goes back there. `room_id` is the room the request named.
+    pub fn start_room_pull(
+        &mut self,
+        transfer_id: &str,
+        requester: &str,
+        from_chunk: usize,
+        budget: usize,
+        room_id: &str,
+        supernode_id: &str,
+    ) -> Vec<TransferEvent> {
+        if self.offer_was_withdrawn(transfer_id) {
+            return vec![];
+        }
+        let Some(xfer) = self.outbound.get_mut(transfer_id) else {
+            debug!("[file] request for unknown/expired transfer {transfer_id}; ignoring");
+            return vec![];
+        };
+        if xfer.supernode_id.is_empty() && !supernode_id.is_empty() {
+            xfer.supernode_id = supernode_id.to_owned();
+        }
+        let now = unix_now_f64();
+        let total = xfer.total_chunks;
+        let pull = xfer.pulls.entry(requester.to_owned()).or_default();
+        pull.chunks_sent = from_chunk.min(total);
+        if !room_id.is_empty() {
+            pull.room_id = room_id.to_owned();
+        }
+        pull.supernode_id = supernode_id.to_owned();
+        pull.state = TransferState::Transferring;
+        pull.last_progress_at = now;
+        pull.stall_count = 0;
+        pull.stalled_since = None;
+        pull.retry_after = 0.0;
+        let cursor = pull.chunks_sent;
+        xfer.state = TransferState::Transferring;
+        xfer.last_progress_at = now;
+        xfer.finished_at = None;
+        let (evs, next, _done) = emit_chunks(xfer, cursor, budget, requester);
+        if let Some(pull) = xfer.pulls.get_mut(requester) {
+            pull.chunks_sent = next;
+            if xfer.state == TransferState::Failed {
+                pull.state = TransferState::Failed;
+            }
+        }
+        evs
+    }
+
+    /// Remember the host a room offer was advertised on.
+    ///
+    /// A revoke uses this when several downloads are in flight, so it is not
+    /// sent to whichever member's voice host happens to be current.
+    pub fn remember_room_host(&mut self, transfer_id: &str, supernode_id: &str) {
+        if supernode_id.is_empty() {
+            return;
+        }
+        if let Some(xfer) = self.outbound.get_mut(transfer_id) {
+            xfer.supernode_id = supernode_id.to_owned();
+        }
+    }
+
     fn restart_outbound(
         xfer: &mut OutboundTransfer,
         requester: &str,
@@ -984,6 +1088,68 @@ impl FileTransferManager {
         next_chunk_events(xfer, budget)
     }
 
+    /// Continue every ready room download of `transfer_id`.
+    ///
+    /// `None` when the offer has no per-requester pulls, so the caller keeps
+    /// using [`Self::pump_stream`]. `Some` — possibly empty, when every pull
+    /// is waiting out its backoff — means those pulls own the send.
+    pub fn pump_room_pulls(
+        &mut self,
+        transfer_id: &str,
+        budget: usize,
+    ) -> Option<Vec<RoomPullSlice>> {
+        let xfer = self.outbound.get_mut(transfer_id)?;
+        if xfer.pulls.is_empty() {
+            return None;
+        }
+        let now = unix_now_f64();
+        let ready: Vec<String> = xfer
+            .pulls
+            .iter()
+            .filter(|(_, pull)| {
+                pull.state == TransferState::Transferring && pull.retry_after <= now
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ready.len());
+        for requester in ready {
+            let Some((cursor, room_id, supernode_id)) = xfer.pulls.get(&requester).map(|pull| {
+                (
+                    pull.chunks_sent,
+                    pull.room_id.clone(),
+                    pull.supernode_id.clone(),
+                )
+            }) else {
+                continue;
+            };
+            let (evs, next, _done) = emit_chunks(xfer, cursor, budget, &requester);
+            let failed = xfer.state == TransferState::Failed;
+            if let Some(pull) = xfer.pulls.get_mut(&requester) {
+                pull.chunks_sent = next;
+                if failed {
+                    pull.state = TransferState::Failed;
+                }
+            }
+            if failed {
+                for pull in xfer.pulls.values_mut() {
+                    if pull.state == TransferState::Transferring {
+                        pull.state = TransferState::Failed;
+                    }
+                }
+            }
+            out.push(RoomPullSlice {
+                requester,
+                room_id,
+                supernode_id,
+                events: evs,
+            });
+            if failed {
+                break;
+            }
+        }
+        Some(out)
+    }
+
     /// Route for an inbound offer: `(origin_peer, room_id, supernode_id)`.
     ///
     /// Needed to address the `SfuFileRequest` back at whoever advertised it.
@@ -995,12 +1161,23 @@ impl FileTransferManager {
 
     /// Route for an outbound room transfer: `(room_id, supernode_id)`.
     ///
-    /// Room transfers put the room id in `peer_id` (the UI keys chips by room),
-    /// and the supernode is resolved by the caller when this is empty.
+    /// Room transfers put the room id in `peer_id` (the UI keys chips by room).
+    /// One live download returns the room and host that request arrived on.
+    /// Several live downloads, or none, return the room and the host the
+    /// offer was advertised on. An empty host is resolved by the caller.
     pub fn outbound_route(&self, transfer_id: &str) -> Option<(String, String)> {
-        self.outbound
-            .get(transfer_id)
-            .map(|x| (x.peer_id.clone(), String::new()))
+        let xfer = self.outbound.get(transfer_id)?;
+        let live: Vec<(String, String)> = xfer
+            .pulls
+            .values()
+            .filter(|pull| pull.state == TransferState::Transferring)
+            .map(|pull| (pull.room_id.clone(), pull.supernode_id.clone()))
+            .take(2)
+            .collect();
+        if let [(room_id, supernode_id)] = live.as_slice() {
+            return Some((room_id.clone(), supernode_id.clone()));
+        }
+        Some((xfer.peer_id.clone(), xfer.supernode_id.clone()))
     }
 
     /// Withdraw an outbound offer: no further request for it will be served.
@@ -1148,7 +1325,16 @@ impl FileTransferManager {
         let now = unix_now_f64();
         self.outbound
             .iter()
-            .filter(|(_, x)| x.state == TransferState::Transferring && x.retry_after <= now)
+            .filter(|(_, x)| {
+                if x.pulls.is_empty() {
+                    x.state == TransferState::Transferring && x.retry_after <= now
+                } else {
+                    x.state != TransferState::Failed
+                        && x.pulls.values().any(|pull| {
+                            pull.state == TransferState::Transferring && pull.retry_after <= now
+                        })
+                }
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1203,6 +1389,102 @@ impl FileTransferManager {
         if let Some(x) = self.outbound.get_mut(transfer_id) {
             x.state = TransferState::Complete;
             x.finished_at = Some(unix_now_f64());
+        }
+    }
+
+    /// Rewind one requester's cursor by `n` chunks that were not actually sent.
+    pub fn unsend_pull(&mut self, transfer_id: &str, requester: &str, n: usize) {
+        let Some(xfer) = self.outbound.get_mut(transfer_id) else {
+            return;
+        };
+        let Some(pull) = xfer.pulls.get_mut(requester) else {
+            return;
+        };
+        pull.chunks_sent = pull.chunks_sent.saturating_sub(n);
+        if pull.state == TransferState::Complete {
+            pull.state = TransferState::Transferring;
+        }
+    }
+
+    /// A frame of this requester's download went out.
+    ///
+    /// The offer's progress time moves too, so a live pull is not judged idle
+    /// and collected while its chunks are still flowing.
+    pub fn note_pull_progress(&mut self, transfer_id: &str, requester: &str) {
+        let now = unix_now_f64();
+        let Some(xfer) = self.outbound.get_mut(transfer_id) else {
+            return;
+        };
+        xfer.last_progress_at = now;
+        if let Some(pull) = xfer.pulls.get_mut(requester) {
+            pull.last_progress_at = now;
+            pull.stall_count = 0;
+            pull.stalled_since = None;
+            pull.retry_after = 0.0;
+        }
+    }
+
+    /// Record a pump turn whose frames for `requester` reached no transport.
+    ///
+    /// Gives up on that download after [`STALL_GIVE_UP_SECS`]. The failure is
+    /// surfaced only when no other member is still receiving the file.
+    pub fn note_pull_stalled(&mut self, transfer_id: &str, requester: &str) -> Option<String> {
+        let now = unix_now_f64();
+        let xfer = self.outbound.get_mut(transfer_id)?;
+        let gave_up = {
+            let pull = xfer.pulls.get_mut(requester)?;
+            let since = *pull.stalled_since.get_or_insert(now);
+            pull.stall_count = pull.stall_count.saturating_add(1);
+            if now - since >= STALL_GIVE_UP_SECS {
+                pull.state = TransferState::Failed;
+                true
+            } else {
+                let steps = pull.stall_count.min(16).saturating_sub(1) as i32;
+                let backoff =
+                    (STALL_BACKOFF_BASE_SECS * 2f64.powi(steps)).min(STALL_BACKOFF_MAX_SECS);
+                pull.retry_after = now + backoff;
+                false
+            }
+        };
+        if !gave_up {
+            return None;
+        }
+        let others = xfer
+            .pulls
+            .values()
+            .any(|other| other.state == TransferState::Transferring);
+        if others {
+            return None;
+        }
+        xfer.state = TransferState::Failed;
+        xfer.finished_at = Some(now);
+        Some("no transport available to send on".to_owned())
+    }
+
+    /// COMPLETE for one requester was handed to a transport.
+    ///
+    /// The offer stays answerable for anyone else. It goes back to `Pending`
+    /// once nobody is still downloading, so the path is kept until the offer
+    /// TTL rather than treated as a finished 1:1 send.
+    pub fn mark_pull_complete(&mut self, transfer_id: &str, requester: &str) {
+        let Some(xfer) = self.outbound.get_mut(transfer_id) else {
+            return;
+        };
+        if let Some(pull) = xfer.pulls.get_mut(requester) {
+            pull.state = TransferState::Complete;
+            pull.retry_after = 0.0;
+        }
+        let still = xfer
+            .pulls
+            .values()
+            .any(|pull| pull.state == TransferState::Transferring);
+        if still {
+            xfer.state = TransferState::Transferring;
+            xfer.finished_at = None;
+        } else {
+            xfer.state = TransferState::Pending;
+            xfer.finished_at = None;
+            xfer.last_progress_at = unix_now_f64();
         }
     }
 
@@ -1316,6 +1598,8 @@ impl FileTransferManager {
             stall_count: 0,
             stalled_since: None,
             retry_after: 0.0,
+            pulls: HashMap::new(),
+            supernode_id: String::new(),
         };
 
         let mut events = Vec::new();
@@ -2245,21 +2529,49 @@ impl FileTransferManager {
 
 // ── Build chunk events for an outbound transfer ───────────────────────────────
 
-/// Emit at most `budget` chunk frames, resuming from `xfer.chunks_sent`.
+/// One requester's next slice, with the room and host that slice must use.
+pub struct RoomPullSlice {
+    pub requester: String,
+    pub room_id: String,
+    pub supernode_id: String,
+    pub events: Vec<TransferEvent>,
+}
+
+impl Default for RoomPull {
+    fn default() -> Self {
+        Self {
+            chunks_sent: 0,
+            room_id: String::new(),
+            supernode_id: String::new(),
+            state: TransferState::Pending,
+            last_progress_at: 0.0,
+            stall_count: 0,
+            stalled_since: None,
+            retry_after: 0.0,
+        }
+    }
+}
+
+/// Emit at most `budget` chunk frames, resuming from `cursor`.
 ///
-/// Returns `(events, done)`. `done` is true once the COMPLETE frame has been
-/// appended, i.e. the transfer has been fully emitted.
+/// Returns `(events, new_cursor, done)`. `done` is true once the COMPLETE
+/// frame has been appended, or the source could not be read. A failed read
+/// fails the whole offer: the file is gone for every requester.
 ///
-/// This is the pump the streaming path drives: the caller emits a bounded slice
-/// per turn and stops when the transport signals backpressure, so a 250 MB file
-/// never materializes 4 000 base64 frames at once.
-fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<TransferEvent>, bool) {
+/// `to` is written onto each frame when it is non-empty. The 1:1 cursor and
+/// each room pull pass their own.
+fn emit_chunks(
+    xfer: &mut OutboundTransfer,
+    mut cursor: usize,
+    budget: usize,
+    to: &str,
+) -> (Vec<TransferEvent>, usize, bool) {
     // Two pushes per chunk (frame + progress) plus the trailing COMPLETE.
     let mut evs = Vec::with_capacity(budget * 2 + 1);
     let mut emitted = 0usize;
 
-    while xfer.chunks_sent < xfer.total_chunks && emitted < budget {
-        let i = xfer.chunks_sent;
+    while cursor < xfer.total_chunks && emitted < budget {
+        let i = cursor;
         let Some(chunk) = xfer.source.read_chunk(i) else {
             warn!(
                 "[file] source read failed at chunk {i} for {}; aborting stream",
@@ -2271,7 +2583,7 @@ fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<Transfe
                 transfer_id: xfer.transfer_id.clone(),
                 reason: "source file unreadable".into(),
             });
-            return (evs, true);
+            return (evs, cursor, true);
         };
 
         let mut p = serde_json::Map::new();
@@ -2281,8 +2593,8 @@ fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<Transfe
         );
         p.insert("chunk_index".into(), Value::Number(i.into()));
         p.insert("data".into(), Value::String(B64.encode(&chunk)));
-        if !xfer.to.is_empty() {
-            p.insert("to".into(), Value::String(xfer.to.clone()));
+        if !to.is_empty() {
+            p.insert("to".into(), Value::String(to.to_owned()));
         }
         evs.push(TransferEvent::SendMessage {
             peer_id: xfer.peer_id.clone(),
@@ -2290,29 +2602,29 @@ fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<Transfe
             payload: p,
         });
 
-        xfer.chunks_sent += 1;
+        cursor += 1;
         emitted += 1;
 
         // Throttle progress: one event per chunk floods the bounded event
         // channel, which drops on overflow — and `Complete` rides the same
         // channel. Report on ~1 % boundaries and always on the last chunk.
-        if progress_is_reportable(xfer.chunks_sent, xfer.total_chunks) {
+        if progress_is_reportable(cursor, xfer.total_chunks) {
             evs.push(TransferEvent::Progress {
                 transfer_id: xfer.transfer_id.clone(),
-                progress: xfer.chunks_sent as f64 / xfer.total_chunks as f64,
+                progress: cursor as f64 / xfer.total_chunks as f64,
             });
         }
     }
 
-    let done = xfer.chunks_sent >= xfer.total_chunks;
+    let done = cursor >= xfer.total_chunks;
     if done {
         let mut p = serde_json::Map::new();
         p.insert(
             "transfer_id".into(),
             Value::String(xfer.transfer_id.clone()),
         );
-        if !xfer.to.is_empty() {
-            p.insert("to".into(), Value::String(xfer.to.clone()));
+        if !to.is_empty() {
+            p.insert("to".into(), Value::String(to.to_owned()));
         }
         evs.push(TransferEvent::SendMessage {
             peer_id: xfer.peer_id.clone(),
@@ -2320,6 +2632,22 @@ fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<Transfe
             payload: p,
         });
     }
+    (evs, cursor, done)
+}
+
+/// Emit at most `budget` chunk frames, resuming from `xfer.chunks_sent`.
+///
+/// Returns `(events, done)`. `done` is true once the COMPLETE frame has been
+/// appended, i.e. the transfer has been fully emitted.
+///
+/// This is the pump the streaming path drives: the caller emits a bounded slice
+/// per turn and stops when the transport signals backpressure, so a 250 MB file
+/// never materializes 4 000 base64 frames at once.
+fn next_chunk_events(xfer: &mut OutboundTransfer, budget: usize) -> (Vec<TransferEvent>, bool) {
+    let to = xfer.to.clone();
+    let cursor = xfer.chunks_sent;
+    let (evs, next, done) = emit_chunks(xfer, cursor, budget, &to);
+    xfer.chunks_sent = next;
     (evs, done)
 }
 
@@ -4161,5 +4489,94 @@ mod tests {
         // Not reserved: only the exact stems are.
         assert_eq!(safe_file_name("console.log"), "console.log");
         assert_eq!(safe_file_name("com10.bin"), "com10.bin");
+    }
+
+    fn chunk_to(evs: &[TransferEvent]) -> Option<(u64, String)> {
+        evs.iter().find_map(|ev| match ev {
+            TransferEvent::SendMessage {
+                message_type: MessageType::FileTransferChunk,
+                payload,
+                ..
+            } => Some((
+                payload.get("chunk_index").and_then(Value::as_u64)?,
+                payload
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            )),
+            _ => None,
+        })
+    }
+
+    /// Two members of one room file each keep the cursor and host their own
+    /// request started on. The offer's single 1:1 cursor stays untouched.
+    #[test]
+    fn two_room_pulls_keep_separate_cursors_and_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("room.bin");
+        std::fs::write(&path, vec![7u8; CHUNK_SIZE + 8]).unwrap();
+        let mut mgr = FileTransferManager::new();
+        let (tid, _) = mgr
+            .offer_file_from_path("default", "room.bin", &path, "room_file", false)
+            .unwrap();
+        mgr.remember_room_host(&tid, "offer-host");
+
+        let alice = mgr.start_room_pull(&tid, "alice", 0, 1, "default", "host-a");
+        let bob = mgr.start_room_pull(&tid, "bob", 0, 1, "default", "host-b");
+        assert_eq!(chunk_to(&alice), Some((0, "alice".to_owned())));
+        assert_eq!(chunk_to(&bob), Some((0, "bob".to_owned())));
+        let offer = mgr.outbound.get(&tid).unwrap();
+        assert_eq!(offer.chunks_sent, 0);
+        assert!(offer.to.is_empty());
+        assert_eq!(
+            mgr.outbound_route(&tid),
+            Some(("default".to_owned(), "offer-host".to_owned())),
+            "two live downloads route a revoke to the host the offer was advertised on"
+        );
+
+        let slices = mgr.pump_room_pulls(&tid, 1).expect("pulls own the send");
+        assert_eq!(slices.len(), 2);
+        for slice in &slices {
+            assert_eq!(slice.room_id, "default");
+            assert_eq!(
+                chunk_to(&slice.events),
+                Some((1, slice.requester.clone())),
+                "the next slice continues that requester"
+            );
+            let host = if slice.requester == "alice" {
+                "host-a"
+            } else if slice.requester == "bob" {
+                "host-b"
+            } else {
+                panic!("unexpected requester {}", slice.requester);
+            };
+            assert_eq!(slice.supernode_id, host);
+        }
+    }
+
+    /// One download keeps the host and room the request named for later slices.
+    #[test]
+    fn one_room_pull_keeps_the_request_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("room.bin");
+        std::fs::write(&path, vec![9u8; CHUNK_SIZE + 8]).unwrap();
+        let mut mgr = FileTransferManager::new();
+        let (tid, _) = mgr
+            .offer_file_from_path("default", "room.bin", &path, "room_file", false)
+            .unwrap();
+        mgr.remember_room_host(&tid, "offer-host");
+        let _ = mgr.start_room_pull(&tid, "alice", 0, 1, "room-x", "request-host");
+        assert_eq!(
+            mgr.outbound_route(&tid),
+            Some(("room-x".to_owned(), "request-host".to_owned()))
+        );
+        let slices = mgr
+            .pump_room_pulls(&tid, 1)
+            .expect("the pull owns the send");
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].requester, "alice");
+        assert_eq!(slices[0].room_id, "room-x");
+        assert_eq!(slices[0].supernode_id, "request-host");
     }
 }

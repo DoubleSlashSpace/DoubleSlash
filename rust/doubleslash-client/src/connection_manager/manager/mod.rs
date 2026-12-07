@@ -193,8 +193,13 @@ pub struct ConnectionManager {
     /// Room we are resuming via a live-sibling fan-out and awaiting an
     /// authoritative `SfuMembers` ack for. The sibling that answers is the one
     /// that still holds the room, so it becomes `current_supernode_id`. Cleared
-    /// on the first ack (or when the resume otherwise completes).
+    /// on the first ack from a node in [`Self::failover_confirm_from`] (or when
+    /// the resume otherwise completes).
     failover_pending_room: Option<String>,
+    /// Nodes asked to take over [`Self::failover_pending_room`]. A roster for
+    /// the same room id from any other node is an ordinary update: every
+    /// cluster hosts `default` under that id.
+    failover_confirm_from: HashSet<String>,
 
     /// Quinn QUIC endpoint (lazily created on first use).
     quic_endpoint: Option<quinn::Endpoint>,
@@ -593,6 +598,7 @@ impl ConnectionManager {
             pending_failover_rejoin: HashMap::new(),
             failover_in_progress: HashSet::new(),
             failover_pending_room: None,
+            failover_confirm_from: HashSet::new(),
             quic_endpoint: None,
             quic_socket: None,
             network_handover: None,
@@ -1248,6 +1254,10 @@ impl ConnectionManager {
                             }
                         }
                         ConnectionCommand::JoinRoom { supernode_id, room_id } => {
+                            // An explicit join replaces the voice selection, so a
+                            // failover saved for the room we were in must not
+                            // resume over this one when its node returns.
+                            self.take_over_voice_selection();
                             self.current_supernode_id = supernode_id.clone();
                             self.current_room_id = room_id.clone();
                             // Nothing buffered or remembered from a previous
@@ -1266,6 +1276,7 @@ impl ConnectionManager {
                             // Pending key must match the *live* host that will
                             // answer (B/C after A is down). UI still passes the
                             // invite supernode (A); live_room_route rewrites.
+                            self.take_over_voice_selection();
                             let route = self.live_room_route(&supernode_id);
                             self.current_supernode_id = route.clone();
                             self.current_room_id = room_id.clone();
@@ -1474,14 +1485,20 @@ impl ConnectionManager {
                             if self.withdraw_offer_in_preparation(&transfer_id) {
                                 continue;
                             }
-                            let room = self.room_file_mgr.outbound_route(&transfer_id).map(|(r, _)| r);
+                            let route = self.room_file_mgr.outbound_route(&transfer_id);
                             let revoked = self.room_file_mgr.revoke_outbound(&transfer_id)
                                 | self.file_mgr.revoke_outbound(&transfer_id);
                             if !revoked {
                                 continue;
                             }
-                            if let Some(room_id) = room {
-                                let sn = self.current_supernode_id.clone();
+                            if let Some((room_id, host)) = route {
+                                // The offer was advertised on `host`. The voice
+                                // room may have moved since, or there may be none.
+                                let sn = if host.is_empty() {
+                                    self.current_supernode_id.clone()
+                                } else {
+                                    host
+                                };
                                 info!(
                                     "[room.file.v1] revoking transfer {} — sender deleted the message",
                                     &transfer_id[..8.min(transfer_id.len())]
@@ -1709,9 +1726,38 @@ impl ConnectionManager {
             }
         }
         for tid in self.room_file_mgr.active_outbound_streams() {
-            let (evs, _done) = self
-                .room_file_mgr
-                .pump_stream(&tid, crate::file_transfer::ROOM_FILE_CHUNK_BUDGET);
+            let budget = crate::file_transfer::ROOM_FILE_CHUNK_BUDGET;
+            if let Some(slices) = self.room_file_mgr.pump_room_pulls(&tid, budget) {
+                // Each requester keeps the host that accepted their download.
+                // An offer with no pulls still uses the single cursor below.
+                for slice in slices {
+                    if slice.events.is_empty() {
+                        continue;
+                    }
+                    let sn = if slice.supernode_id.is_empty() {
+                        self.current_supernode_id.clone()
+                    } else {
+                        slice.supernode_id
+                    };
+                    let room_id = if slice.room_id.is_empty() {
+                        self.room_file_mgr
+                            .outbound_route(&tid)
+                            .map(|(room, _)| room)
+                            .unwrap_or_default()
+                    } else {
+                        slice.room_id
+                    };
+                    self.dispatch_room_transfer_events(
+                        slice.events,
+                        &sn,
+                        &room_id,
+                        &slice.requester,
+                    )
+                    .await;
+                }
+                continue;
+            }
+            let (evs, _done) = self.room_file_mgr.pump_stream(&tid, budget);
             if evs.is_empty() {
                 continue;
             }
@@ -1724,7 +1770,8 @@ impl ConnectionManager {
             } else {
                 sn
             };
-            self.dispatch_room_transfer_events(evs, &sn, &room_id).await;
+            self.dispatch_room_transfer_events(evs, &sn, &room_id, "")
+                .await;
         }
     }
 
@@ -2236,31 +2283,10 @@ impl ConnectionManager {
                 // member, resume the room here now that it's connected. The
                 // sibling already trusts us (client-auth was replicated) and has
                 // the room ACL (room-grant replication).
-                if let Some(room_id) = self.pending_failover_rejoin.remove(&peer_id) {
-                    info!(
-                        "Cluster failover: resuming room {} on sibling {}",
-                        &room_id[..12.min(room_id.len())],
-                        &peer_id[..12.min(peer_id.len())]
-                    );
-                    // Several siblings may have been armed for this room (all
-                    // were down). This one won the race — disarm the rest so a
-                    // later reconnect doesn't seize the room a second time, and
-                    // cancel any live-sibling fan-out awaiting confirmation.
-                    self.pending_failover_rejoin.retain(|_, r| *r != room_id);
-                    if self.failover_pending_room.as_deref() == Some(room_id.as_str()) {
-                        self.failover_pending_room = None;
-                    }
-                    self.current_supernode_id = peer_id.clone();
-                    self.current_room_id = room_id.clone();
-                    self.send_room_join(&peer_id, &room_id).await;
-                    self.ensure_room_relay(&peer_id).await;
-                    // Tell the UI the room moved to this member so it follows the
-                    // failover instead of showing offline / no room.
-                    self.emit_event(ConnectionEvent::RoomFailedOver {
-                        supernode_id: peer_id.clone(),
-                        room_id: room_id.clone(),
-                    });
-                }
+                // A saved rejoin is adopted only when that room is still the
+                // voice selection. Leave and an explicit join disarm it; a
+                // selection that moved some other way is checked again here.
+                self.resume_pending_failover(&peer_id).await;
                 // A pasted room invite was waiting on this supernode to connect —
                 // now enter the room via the normal (token-validated) join path.
                 if let Some(entry) = self.pending_room_invite_entries.remove(&peer_id) {

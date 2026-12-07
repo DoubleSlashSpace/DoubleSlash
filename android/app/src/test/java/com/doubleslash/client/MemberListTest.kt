@@ -208,6 +208,68 @@ class MemberListTest {
     }
 
     @Test
+    fun `an open room uses the latest roster for its cluster`() {
+        val opened = Room(
+            roomId = "default",
+            supernodeId = "nodeA",
+            cluster = listOf("nodeA"),
+        )
+        val listed = opened.copy(cluster = listOf("nodeA", "nodeA2"))
+        val other = Room(
+            roomId = "default",
+            supernodeId = "nodeB",
+            cluster = listOf("nodeB"),
+        )
+        val rooms = listOf(listed, other)
+        val resolved = resolveOpenRoom(opened, rooms)
+        assertTrue("nodeA2" in resolved.rosterScope)
+        assertTrue(isRoomEvent(resolved, "default", "nodeA2"))
+        assertFalse(isRoomEvent(opened, "default", "nodeA2"))
+        assertFalse(isRoomEvent(resolved, "default", "nodeB"))
+        assertTrue(eventMatchesOpenRoom(opened, rooms, "default", "nodeA2"))
+        assertFalse(eventMatchesOpenRoom(opened, rooms, "default", "nodeB"))
+        assertEquals(opened, resolveOpenRoom(opened, listOf(other)))
+    }
+
+    @Test
+    fun `a cluster_members roster reaches the open room before the next list`() {
+        val opened = Room(
+            roomId = "default",
+            supernodeId = "nodeA=",
+            cluster = listOf("nodeA="),
+        )
+        val other = Room(
+            roomId = "default",
+            supernodeId = "nodeB",
+            cluster = listOf("nodeB"),
+        )
+        val fromHost = roomsWithClusterMembers(
+            listOf(opened, other),
+            "nodeA",
+            listOf("nodeA2="),
+        )
+        val resolved = resolveOpenRoom(opened, fromHost)
+        assertEquals(listOf("nodeA=", "nodeA2="), resolved.cluster)
+        assertTrue(eventMatchesOpenRoom(opened, fromHost, "default", "nodeA2"))
+        assertFalse(eventMatchesOpenRoom(opened, fromHost, "default", "nodeB"))
+        assertEquals(other, fromHost[1])
+
+        // The reporting node is the new sibling. Its members omit itself and
+        // name the host the open room already has.
+        val fromSibling = roomsWithClusterMembers(
+            listOf(opened, other),
+            "nodeA2",
+            listOf("nodeA"),
+        )
+        assertTrue("nodeA2" in resolveOpenRoom(opened, fromSibling).rosterScope)
+        assertEquals(other.cluster, fromSibling[1].cluster)
+        assertEquals(
+            opened,
+            roomsWithClusterMembers(listOf(opened), "", listOf("nodeA2")).single(),
+        )
+    }
+
+    @Test
     fun `an alert opens the cluster that delivered it`() {
         val a = Room(
             roomId = "default",

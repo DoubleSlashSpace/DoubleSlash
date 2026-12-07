@@ -139,6 +139,10 @@ impl ConnectionManager {
                 let (transfer_id, evs) = self
                     .room_file_mgr
                     .insert_prepared(&room_id, &rel_path, offer, false);
+                // Revoke later addresses the node that advertised the offer,
+                // which is not necessarily the sender's voice host.
+                self.room_file_mgr
+                    .remember_room_host(&transfer_id, &supernode_id);
                 self.emit_event(ConnectionEvent::FileOffered {
                     transfer_id,
                     peer_id: room_id.clone(),
@@ -149,7 +153,7 @@ impl ConnectionManager {
                     origin_id: self.identity.public_id(),
                     supernode_id: supernode_id.clone(),
                 });
-                self.dispatch_room_transfer_events(evs, &supernode_id, &room_id)
+                self.dispatch_room_transfer_events(evs, &supernode_id, &room_id, "")
                     .await;
             }
         }
@@ -189,7 +193,7 @@ impl ConnectionManager {
         if room {
             // The transfer record carries its room and supernode.
             let evs = self.room_file_mgr.on_file_hashed(&transfer_id, result);
-            self.dispatch_room_transfer_events(evs, "", "").await;
+            self.dispatch_room_transfer_events(evs, "", "", "").await;
         } else {
             let evs = self.file_mgr.on_file_hashed(&transfer_id, result);
             self.dispatch_transfer_events(evs).await;

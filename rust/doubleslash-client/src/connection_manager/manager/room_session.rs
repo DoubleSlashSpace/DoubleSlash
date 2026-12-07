@@ -446,6 +446,9 @@ impl ConnectionManager {
         };
         self.failover_in_progress.insert(lost_supernode.to_owned());
         self.current_room_id = room_id.to_owned();
+        // Only a node recorded here may confirm the move. Another cluster's
+        // copy of this room id (always `default`) must not.
+        self.failover_confirm_from.clear();
 
         // Attempt the rejoin on every live sibling now. Whichever still has the
         // room replies with `SfuMembers`; until one does, point outbound room
@@ -461,6 +464,7 @@ impl ConnectionManager {
                 live.len()
             );
             for sibling_id in &live {
+                self.failover_confirm_from.insert(sibling_id.clone());
                 self.send_room_join(sibling_id, room_id).await;
                 self.ensure_room_relay(sibling_id).await;
             }
@@ -468,7 +472,7 @@ impl ConnectionManager {
 
         // Arm every not-yet-live sibling to replay the join when it (re)connects,
         // dialing the ones we have no session task for. The first to come back
-        // and accept the room wins.
+        // and accept the room wins, if this room is still the voice selection.
         //
         // Only arm the node we just lost when there is *no* live sibling to fan
         // out to — its return is a valid resume path then. When a fan-out is in
@@ -479,16 +483,113 @@ impl ConnectionManager {
         if live.is_empty() {
             self.pending_failover_rejoin
                 .insert(lost_supernode.to_owned(), room_id.to_owned());
+            self.failover_confirm_from.insert(lost_supernode.to_owned());
         }
         for (sibling_id, ws_url) in cold {
             self.pending_failover_rejoin
                 .insert(sibling_id.clone(), room_id.to_owned());
+            self.failover_confirm_from.insert(sibling_id.clone());
             // A sibling with an existing session has a task already retrying on
             // its own backoff; only one we have never dialed needs one spawned.
             if !self.supernodes.contains_key(&sibling_id) {
                 self.connect_supernode_ws(sibling_id, vec![ws_url]).await;
             }
         }
+    }
+
+    /// Pad-tolerant node id compare. Two empty ids do not match.
+    pub(super) fn same_node(a: &str, b: &str) -> bool {
+        !a.is_empty() && (a == b || a.trim_end_matches('=') == b.trim_end_matches('='))
+    }
+
+    pub(super) fn confirm_set_has(set: &HashSet<String>, id: &str) -> bool {
+        set.iter().any(|known| Self::same_node(known, id))
+    }
+
+    /// True when a live failover for `room_id` is waiting on an answer from `sender`.
+    pub(super) fn failover_confirmed_by(&self, room_id: &str, sender: &str) -> bool {
+        self.failover_pending_room.as_deref() == Some(room_id)
+            && Self::confirm_set_has(&self.failover_confirm_from, sender)
+    }
+
+    /// Drop saved rejoins and confirmation rights for `room_id` on `supernode_id`'s
+    /// cluster. Another cluster's copy of the same room id is left armed.
+    fn disarm_failover_cluster(&mut self, supernode_id: &str, room_id: &str) {
+        let cluster = self.cluster_member_ids(supernode_id);
+        let in_cluster = |node: &str| {
+            Self::same_node(supernode_id, node)
+                || cluster.iter().any(|id| Self::same_node(id, node))
+        };
+        self.pending_failover_rejoin
+            .retain(|node, r| !(r == room_id && in_cluster(node)));
+        let pending_is_room = self.failover_pending_room.as_deref() == Some(room_id);
+        // A cold failover never sets `failover_pending_room`. Its confirm set
+        // still names this cluster, and a leave has to drop those too.
+        if pending_is_room || self.failover_pending_room.is_none() {
+            self.failover_confirm_from.retain(|id| !in_cluster(id));
+            if pending_is_room && self.failover_confirm_from.is_empty() {
+                self.failover_pending_room = None;
+            }
+        }
+    }
+
+    /// An explicit voice join replaces whatever failover was in flight.
+    pub(super) fn take_over_voice_selection(&mut self) {
+        self.pending_failover_rejoin.clear();
+        self.failover_pending_room = None;
+        self.failover_confirm_from.clear();
+    }
+
+    /// True when `room_id` is still the voice room a returning `peer_id` may resume.
+    ///
+    /// Host empty: every sibling was down and the user has not left or switched.
+    /// Host is `peer_id`: that node is already the selection. Both in the confirm
+    /// set: a live fan-out is still waiting, and the first returning sibling wins.
+    fn failover_resume_still_selected(&self, peer_id: &str, room_id: &str) -> bool {
+        if self.current_room_id != room_id {
+            return false;
+        }
+        if self.current_supernode_id.is_empty()
+            || Self::same_node(&self.current_supernode_id, peer_id)
+        {
+            return true;
+        }
+        Self::confirm_set_has(&self.failover_confirm_from, peer_id)
+            && Self::confirm_set_has(&self.failover_confirm_from, &self.current_supernode_id)
+    }
+
+    /// Adopt a saved rejoin now that `peer_id` is connected, when that room is
+    /// still the voice selection.
+    pub(super) async fn resume_pending_failover(&mut self, peer_id: &str) {
+        let Some(room_id) = self.pending_failover_rejoin.remove(peer_id) else {
+            return;
+        };
+        if !self.failover_resume_still_selected(peer_id, &room_id) {
+            info!(
+                "Cluster failover: room {} is no longer the voice selection; not resuming on {}",
+                &room_id[..12.min(room_id.len())],
+                &peer_id[..12.min(peer_id.len())]
+            );
+            return;
+        }
+        info!(
+            "Cluster failover: resuming room {} on sibling {}",
+            &room_id[..12.min(room_id.len())],
+            &peer_id[..12.min(peer_id.len())]
+        );
+        // This node won. Disarm the rest of its cluster so a later sibling
+        // does not seize the room, and drop a live fan-out that was waiting
+        // on this same cluster. Another cluster's rejoins for the same room
+        // id stay armed.
+        self.disarm_failover_cluster(peer_id, &room_id);
+        self.current_supernode_id = peer_id.to_owned();
+        self.current_room_id = room_id.clone();
+        self.send_room_join(peer_id, &room_id).await;
+        self.ensure_room_relay(peer_id).await;
+        self.emit_event(ConnectionEvent::RoomFailedOver {
+            supernode_id: peer_id.to_owned(),
+            room_id,
+        });
     }
 
     /// Seal `inner` into an `EncryptedSignal` envelope addressed to `member_pub`
@@ -1460,13 +1561,29 @@ impl ConnectionManager {
         let joined_here = self.current_room_id == room_id
             && (self.current_supernode_id == supernode_id
                 || targets.contains(&self.current_supernode_id));
-        if joined_here {
+        // Every sibling was offline, so the host is empty and the rejoin is
+        // only a saved request. That request is still this room's voice.
+        // Cluster ids are taken first: the closure cannot borrow `self`.
+        let cluster = self.cluster_member_ids(supernode_id);
+        let waiting_here = self.current_supernode_id.is_empty()
+            && self.current_room_id == room_id
+            && self.pending_failover_rejoin.iter().any(|(node, saved)| {
+                saved == room_id
+                    && (Self::same_node(supernode_id, node)
+                        || cluster.iter().any(|id| Self::same_node(id, node)))
+            });
+        if joined_here || waiting_here {
             self.current_room_id.clear();
             self.current_supernode_id.clear();
-            // Video state is per *stream*, and every stream in that room just
-            // ended. Keeping the completed-frame history would judge the next
-            // session's numbering against this one's.
-            self.video_reassembler.clear();
+            if joined_here {
+                // Video state is per *stream*, and every stream in that room just
+                // ended. Keeping the completed-frame history would judge the next
+                // session's numbering against this one's.
+                self.video_reassembler.clear();
+            }
+            // The saved rejoin would otherwise put us back in this room when
+            // its node returns, including over a room joined since.
+            self.disarm_failover_cluster(supernode_id, room_id);
         }
         // An intentional leave outranks any in-flight `room_absent` retry for
         // this room — don't let the retry timer rejoin a room we just left.
@@ -3159,5 +3276,331 @@ mod leave_tests {
             manager.current_supernode_id, OUTSIDER,
             "voice in another node's room of the same name is untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    //! A failover is confirmed only by a node that was asked to take the room.
+    //! A saved rejoin resumes only while that room is still the voice selection.
+
+    use std::sync::Arc;
+
+    use base64::Engine;
+    use parking_lot::RwLock;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::connection_manager::events::ConnectionEvent;
+    use crate::connection_manager::internal::InternalEvent;
+    use crate::identity::Identity;
+
+    const ROOM: &str = "default";
+
+    fn bare(identity: &Identity) -> String {
+        identity.public_id().trim_end_matches('=').to_owned()
+    }
+
+    fn sign(identity: &Identity, msg: &mut SignalingMessage) {
+        let canonical = msg.canonical_bytes().unwrap();
+        let sig = identity.sign(&canonical);
+        msg.signature = Some(base64::engine::general_purpose::URL_SAFE.encode(sig));
+    }
+
+    fn members_from(identity: &Identity, room_id: &str) -> SignalingMessage {
+        let mut msg = SignalingMessage::new(MessageType::SfuMembers, bare(identity));
+        msg.payload
+            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        msg.payload
+            .insert("members".to_owned(), Value::Array(vec![]));
+        msg.payload
+            .insert("chat_members".to_owned(), Value::Array(vec![]));
+        sign(identity, &mut msg);
+        msg
+    }
+
+    fn denial_from(identity: &Identity, room_id: &str) -> SignalingMessage {
+        let mut msg = SignalingMessage::new(MessageType::SfuJoinResult, bare(identity));
+        msg.payload
+            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        msg.payload
+            .insert("accepted".to_owned(), Value::Bool(false));
+        msg.payload
+            .insert("reason".to_owned(), Value::String("room_absent".to_owned()));
+        sign(identity, &mut msg);
+        msg
+    }
+
+    fn member(id: &str) -> crate::cluster::ClusterMember {
+        crate::cluster::ClusterMember {
+            identity_pub: id.to_owned(),
+            relay_addr: "127.0.0.1:1".to_owned(),
+            cluster_addr: None,
+            ws_addr: Some("127.0.0.1:1".to_owned()),
+        }
+    }
+
+    fn open_manager() -> (
+        tempfile::TempDir,
+        ConnectionManager,
+        mpsc::Receiver<ConnectionEvent>,
+    ) {
+        let profile = tempfile::tempdir().unwrap();
+        let identity = Arc::new(Identity::generate());
+        let store =
+            crate::peer_store::PeerStore::open(&identity, Some(&profile.path().join("peers.dat")))
+                .unwrap();
+        let (manager, events) =
+            ConnectionManager::new_for_test(identity, Arc::new(RwLock::new(store)));
+        (profile, manager, events)
+    }
+
+    fn failed_over(events: &mut mpsc::Receiver<ConnectionEvent>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let ConnectionEvent::RoomFailedOver {
+                supernode_id,
+                room_id,
+            } = event
+            {
+                out.push((supernode_id, room_id));
+            }
+        }
+        out
+    }
+
+    /// Live sibling plus an unrelated cluster, both hosting `default`.
+    async fn live_fanout() -> (
+        tempfile::TempDir,
+        ConnectionManager,
+        mpsc::Receiver<ConnectionEvent>,
+        Arc<Identity>,
+        Arc<Identity>,
+        String,
+        String,
+    ) {
+        let (profile, mut manager, events) = open_manager();
+        let lost_id = Arc::new(Identity::generate());
+        let live_id = Arc::new(Identity::generate());
+        let other_id = Arc::new(Identity::generate());
+        let lost = bare(&lost_id);
+        let live = bare(&live_id);
+        let other = bare(&other_id);
+        // Hold the outbound queues so a routed join has a session to land in.
+        let _lost_rx = manager.test_add_supernode_session(&lost);
+        let _live_rx = manager.test_add_supernode_session(&live);
+        let _other_rx = manager.test_add_supernode_session(&other);
+        manager.record_cluster_members(&lost, &[member(&live)]);
+        manager.test_set_room(&lost, ROOM);
+        manager.maybe_failover_to_cluster(&lost, ROOM).await;
+        (profile, manager, events, live_id, other_id, live, other)
+    }
+
+    #[tokio::test]
+    async fn another_clusters_roster_does_not_confirm_failover() {
+        let (_profile, mut manager, mut events, live_id, other_id, live, other) =
+            live_fanout().await;
+        assert_eq!(manager.current_supernode_id, live);
+        assert_eq!(manager.current_room_id, ROOM);
+        assert_eq!(manager.failover_pending_room.as_deref(), Some(ROOM));
+        assert!(manager.failover_confirm_from.contains(&live));
+        assert!(!ConnectionManager::confirm_set_has(
+            &manager.failover_confirm_from,
+            &other
+        ));
+        assert!(manager.pending_failover_rejoin.is_empty());
+        let _ = failed_over(&mut events);
+
+        manager
+            .handle_inbound_from_supernode(other.clone(), members_from(&other_id, ROOM))
+            .await;
+        assert_eq!(manager.current_supernode_id, live);
+        assert_eq!(manager.failover_pending_room.as_deref(), Some(ROOM));
+        assert!(manager.failover_confirm_from.contains(&live));
+        assert!(
+            failed_over(&mut events).is_empty(),
+            "an ordinary roster for this room id is not a failover"
+        );
+
+        manager
+            .handle_inbound_from_supernode(other.clone(), denial_from(&other_id, ROOM))
+            .await;
+        assert_eq!(manager.test_current_room(), (live.clone(), ROOM.to_owned()));
+        assert_eq!(manager.failover_pending_room.as_deref(), Some(ROOM));
+        assert!(manager.failover_confirm_from.contains(&live));
+
+        manager
+            .handle_inbound_from_supernode(live.clone(), members_from(&live_id, ROOM))
+            .await;
+        assert_eq!(manager.test_current_room(), (live.clone(), ROOM.to_owned()));
+        assert!(manager.failover_pending_room.is_none());
+        assert!(manager.failover_confirm_from.is_empty());
+        assert_eq!(failed_over(&mut events), vec![(live, ROOM.to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn an_asked_denial_ends_that_failover() {
+        let (_profile, mut manager, _events, live_id, _other_id, live, _other) =
+            live_fanout().await;
+        manager
+            .handle_inbound_from_supernode(live.clone(), denial_from(&live_id, ROOM))
+            .await;
+        assert!(manager.current_room_id.is_empty());
+        assert!(manager.current_supernode_id.is_empty());
+        assert!(manager.failover_pending_room.is_none());
+        assert!(manager.failover_confirm_from.is_empty());
+        assert!(manager
+            .pending_room_join_retries
+            .contains_key(&(live, ROOM.to_owned())));
+    }
+
+    /// Every sibling is down. The lost node and the cold sibling are armed,
+    /// and the voice room stays selected with an empty host.
+    async fn cold_wait() -> (
+        tempfile::TempDir,
+        ConnectionManager,
+        mpsc::Receiver<ConnectionEvent>,
+        String,
+        String,
+    ) {
+        let (profile, mut manager, events) = open_manager();
+        let lost = "node-a".to_owned();
+        let sibling = "node-a2".to_owned();
+        let _lost_rx = manager.test_add_supernode_session(&lost);
+        let _sibling_rx = manager.test_add_supernode_session(&sibling);
+        // Already in `supernodes`, so the cold arm does not dial a real socket.
+        manager
+            .supernodes
+            .get_mut(&sibling)
+            .expect("sibling session")
+            .connected = false;
+        manager.record_cluster_members(&lost, &[member(&sibling)]);
+        manager.test_set_room(&lost, ROOM);
+        manager
+            .handle_internal_event(InternalEvent::WsDisconnected {
+                peer_id: lost.clone(),
+            })
+            .await;
+        (profile, manager, events, lost, sibling)
+    }
+
+    #[tokio::test]
+    async fn a_leave_cancels_a_cold_rejoin_and_a_later_connect_stays_gone() {
+        let (_profile, mut manager, mut events, lost, sibling) = cold_wait().await;
+        let _other_rx = manager.test_add_supernode_session("node-b");
+        assert!(manager.current_supernode_id.is_empty());
+        assert_eq!(manager.current_room_id, ROOM);
+        assert!(manager.failover_pending_room.is_none());
+        assert_eq!(
+            manager
+                .pending_failover_rejoin
+                .get(&lost)
+                .map(String::as_str),
+            Some(ROOM)
+        );
+        assert_eq!(
+            manager
+                .pending_failover_rejoin
+                .get(&sibling)
+                .map(String::as_str),
+            Some(ROOM)
+        );
+
+        // Leaving the other cluster's public room is a different room.
+        manager.leave_room_voice("node-b", ROOM).await;
+        assert_eq!(manager.current_room_id, ROOM);
+        assert!(manager.current_supernode_id.is_empty());
+        assert!(manager.pending_failover_rejoin.contains_key(&lost));
+        assert!(manager.pending_failover_rejoin.contains_key(&sibling));
+
+        manager.leave_room_voice(&lost, ROOM).await;
+        assert!(manager.current_room_id.is_empty());
+        assert!(manager.current_supernode_id.is_empty());
+        assert!(manager.pending_failover_rejoin.is_empty());
+        assert!(manager.failover_confirm_from.is_empty());
+
+        let _ = failed_over(&mut events);
+        manager
+            .handle_internal_event(InternalEvent::WsConnected {
+                peer_id: lost.clone(),
+            })
+            .await;
+        assert!(manager.current_room_id.is_empty());
+        assert!(manager.current_supernode_id.is_empty());
+        assert!(
+            failed_over(&mut events).is_empty(),
+            "the node coming back does not rejoin a room the user left"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_returning_sibling_resumes_the_room_while_it_is_still_selected() {
+        let (_profile, mut manager, mut events, lost, sibling) = cold_wait().await;
+        let _ = failed_over(&mut events);
+        manager
+            .handle_internal_event(InternalEvent::WsConnected {
+                peer_id: sibling.clone(),
+            })
+            .await;
+        assert_eq!(
+            manager.test_current_room(),
+            (sibling.clone(), ROOM.to_owned())
+        );
+        assert!(manager.pending_failover_rejoin.is_empty());
+        assert_eq!(
+            failed_over(&mut events),
+            vec![(sibling.clone(), ROOM.to_owned())]
+        );
+
+        // The node we lost comes back after the sibling already took the room.
+        manager
+            .handle_internal_event(InternalEvent::WsConnected { peer_id: lost })
+            .await;
+        assert_eq!(manager.test_current_room(), (sibling, ROOM.to_owned()));
+        assert!(failed_over(&mut events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_leaves_a_room_the_user_already_moved_to() {
+        let (_profile, mut manager, mut events, lost, sibling) = cold_wait().await;
+        manager.take_over_voice_selection();
+        assert!(manager.pending_failover_rejoin.is_empty());
+        assert!(manager.failover_pending_room.is_none());
+        assert!(manager.failover_confirm_from.is_empty());
+
+        // The join cleared the request. A stale copy is still armed, and the
+        // user is already speaking in another room.
+        manager
+            .pending_failover_rejoin
+            .insert(lost.clone(), ROOM.to_owned());
+        manager.test_set_room("node-b", "lobby");
+        let _ = failed_over(&mut events);
+        manager
+            .handle_internal_event(InternalEvent::WsConnected {
+                peer_id: lost.clone(),
+            })
+            .await;
+        assert_eq!(
+            manager.test_current_room(),
+            ("node-b".to_owned(), "lobby".to_owned())
+        );
+        assert!(!manager.pending_failover_rejoin.contains_key(&lost));
+        assert!(failed_over(&mut events).is_empty());
+
+        // Same room id, other cluster: `default` on node-b is not this rejoin.
+        manager
+            .pending_failover_rejoin
+            .insert(lost.clone(), ROOM.to_owned());
+        manager.failover_confirm_from.insert(lost.clone());
+        manager.failover_confirm_from.insert(sibling);
+        manager.test_set_room("node-b", ROOM);
+        manager
+            .handle_internal_event(InternalEvent::WsConnected { peer_id: lost })
+            .await;
+        assert_eq!(
+            manager.test_current_room(),
+            ("node-b".to_owned(), ROOM.to_owned())
+        );
+        assert!(failed_over(&mut events).is_empty());
     }
 }
