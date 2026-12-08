@@ -6740,28 +6740,13 @@ fn clamp_i64_to_i32(n: i64) -> i32 {
 /// Used only for inline transfers; streamed files are written chunk-by-chunk
 /// by the transfer manager and arrive already saved.
 fn save_received_file(rel_path: &str, data: &[u8]) -> Option<String> {
-    use crate::file_transfer::{download_dir, safe_file_name, unique_dest_path};
-    let downloads = download_dir();
-    if let Err(e) = std::fs::create_dir_all(&downloads) {
-        warn!(
-            "Failed to create download directory '{}': {e}",
-            downloads.display()
-        );
-        return None;
+    // `save_inline_download` creates the file with `create_new` before writing,
+    // so two profiles sharing Downloads cannot pick the same path.
+    let saved = crate::file_transfer::save_inline_download(rel_path, data);
+    if let Some(ref path) = saved {
+        info!("Received file saved to {path}");
     }
-    // Never clobber an existing file: two peers sending `clip.mp4` used to
-    // overwrite each other silently.
-    let dest = unique_dest_path(&downloads, &safe_file_name(rel_path));
-    match std::fs::write(&dest, data) {
-        Ok(()) => {
-            info!("Received file saved to {}", dest.display());
-            Some(dest.to_string_lossy().into_owned())
-        }
-        Err(e) => {
-            warn!("Failed to save received file '{}': {e}", dest.display());
-            None
-        }
-    }
+    saved
 }
 
 fn chat_message_to_json(msg: &crate::chat_store::ChatMessage) -> serde_json::Value {

@@ -527,7 +527,7 @@ fn spawn_event_pump(
 
                 queue_portal_datagram(&portal_datagrams, &ev);
 
-                let saved_file = persist_if_file_complete(
+                let outcome = persist_if_file_complete(
                     &chat_store,
                     &history_key,
                     &home_dir,
@@ -535,14 +535,11 @@ fn spawn_event_pump(
                     &ev,
                 );
 
-                let Some(mut payload) = event::to_json(&ev) else {
+                // A save failure must not be reported as file_complete: the UI
+                // drops the transfer, and the user would think the file landed.
+                let Some(payload) = file_event_payload(&ev, outcome) else {
                     continue;
                 };
-                // Where the file landed is decided here, not in the core, so
-                // it is stamped on after rendering rather than inside it.
-                if let Some(path) = saved_file {
-                    payload["path"] = serde_json::Value::String(path);
-                }
                 match serde_json::to_string(&payload) {
                     Ok(json) => sink.emit(&mut guard, &json),
                     Err(e) => warn!("could not encode event: {e}"),
@@ -817,6 +814,17 @@ pub(crate) fn attachment_label(
     }
 }
 
+/// What [`persist_if_file_complete`] did with one core event.
+enum PersistOutcome {
+    /// Not a completed file.
+    Unrelated,
+    /// Stored, or a completion that had no new bytes to write. The string is
+    /// the absolute path, empty when this device already had the file.
+    Stored(Option<String>),
+    /// The bytes were verified and then could not be written.
+    StoreFailed { transfer_id: String, reason: String },
+}
+
 /// Save a completed download and put it in the chat history.
 ///
 /// Returns the absolute path the file ended up at, which the pump stamps onto
@@ -824,16 +832,17 @@ pub(crate) fn attachment_label(
 /// so without this Kotlin would be told a transfer finished and never told
 /// where it landed.
 ///
-/// Small files arrive as bytes and are written here; a streamed file was
-/// already written and verified by the transfer manager, and is left where it
-/// is rather than copied a second time.
+/// Small files arrive as bytes and are written here under a name this device
+/// generates. The wire transfer id stays the chat-row key and is not a path
+/// component. A streamed file was already written and verified by the transfer
+/// manager, and is left where it is rather than copied a second time.
 fn persist_if_file_complete(
     chat_store: &ChatStore,
     history_key: &HistoryKey<'_>,
     home_dir: &Path,
     my_public_id: &str,
     event: &ConnectionEvent,
-) -> Option<String> {
+) -> PersistOutcome {
     use doubleslash_client::chat_store::{ChatMessage, MessageStatus};
     use doubleslash_client::file_transfer::TransferPayload;
 
@@ -847,26 +856,23 @@ fn persist_if_file_complete(
         ..
     } = event
     else {
-        return None;
+        return PersistOutcome::Unrelated;
     };
 
     let saved_path = match payload {
         TransferPayload::SavedAt { path, .. } => path.clone(),
         TransferPayload::Bytes(bytes) => {
             let dir = home_dir.join("received");
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                warn!("could not create the received-files directory: {e}");
-                return None;
+            match save_received_bytes(&dir, rel_path, bytes) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(reason) => {
+                    warn!("{reason}");
+                    return PersistOutcome::StoreFailed {
+                        transfer_id: transfer_id.clone(),
+                        reason,
+                    };
+                }
             }
-            // Prefix with the transfer id: two peers sending "photo.jpg" must
-            // not overwrite each other, and the id is already unique.
-            let safe_name = rel_path.replace(['/', '\\'], "_");
-            let path = dir.join(format!("{transfer_id}-{safe_name}"));
-            if let Err(e) = std::fs::write(&path, bytes) {
-                warn!("could not save the received file: {e}");
-                return None;
-            }
-            path.to_string_lossy().into_owned()
         }
     };
 
@@ -894,7 +900,7 @@ fn persist_if_file_complete(
                 warn!("could not record the received file in history: {e}");
             }
         }
-        return Some(saved_path);
+        return PersistOutcome::Stored(Some(saved_path));
     }
 
     let record = ChatMessage {
@@ -923,7 +929,71 @@ fn persist_if_file_complete(
         warn!("could not record the received file in history: {e}");
     }
 
-    Some(saved_path)
+    PersistOutcome::Stored(Some(saved_path))
+}
+
+/// The event Kotlin should see for a completed file.
+///
+/// A storage failure replaces `file_complete`. The UI treats that event as
+/// success and would otherwise drop the transfer with no error.
+fn file_event_payload(
+    event: &ConnectionEvent,
+    outcome: PersistOutcome,
+) -> Option<serde_json::Value> {
+    match outcome {
+        PersistOutcome::StoreFailed {
+            transfer_id,
+            reason,
+        } => Some(serde_json::json!({
+            "event": "file_failed",
+            "transfer_id": transfer_id,
+            "reason": reason,
+            "retryable": false,
+        })),
+        PersistOutcome::Stored(path) => {
+            let mut payload = event::to_json(event)?;
+            if let Some(path) = path.filter(|path| !path.is_empty()) {
+                payload["path"] = serde_json::Value::String(path);
+            }
+            Some(payload)
+        }
+        PersistOutcome::Unrelated => event::to_json(event),
+    }
+}
+
+/// Write inline bytes under a name this device chose.
+///
+/// The wire transfer id is metadata on the chat row. Putting it in the path
+/// let a sender aim the write outside `received` with `../` components.
+fn save_received_bytes(dir: &Path, rel_path: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not save the received file: {e}"))?;
+    let name = local_received_name(rel_path);
+    let path = doubleslash_client::file_transfer::write_unique_file(dir, &name, bytes)
+        .map_err(|e| format!("could not save the received file: {e}"))?;
+    if !saved_path_is_inside(dir, &path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(
+            "could not save the received file: the path left the received folder".to_owned(),
+        );
+    }
+    Ok(path)
+}
+
+/// `{local uuid}-{sanitised attachment name}`. The uuid is generated here.
+fn local_received_name(rel_path: &str) -> String {
+    let safe = doubleslash_client::file_transfer::safe_file_name(rel_path);
+    let local = uuid::Uuid::new_v4().simple().to_string();
+    format!("{local}-{safe}")
+}
+
+fn saved_path_is_inside(dir: &Path, path: &Path) -> bool {
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    path.starts_with(&dir) && path != dir
 }
 
 /// Pad-insensitive identity compare (URL-safe base64 with or without `=`).
@@ -1454,14 +1524,16 @@ mod tests {
             rel_path: "a.txt".to_owned(),
         };
 
-        let saved = persist_if_file_complete(
+        let PersistOutcome::Stored(Some(saved)) = persist_if_file_complete(
             &store,
             &|_, room| doubleslash_client::chat_store::room_history_id("", room),
             &dir,
             "me",
             &event,
-        )
-        .expect("saved");
+        ) else {
+            panic!("saved");
+        };
+        assert!(!saved.is_empty());
         let history = store
             .get_history(
                 &doubleslash_client::chat_store::room_conversation_id("r1"),
@@ -1512,7 +1584,7 @@ mod tests {
         assert!(offered[0].is_self, "our other device's file is ours");
         assert!(offered[0].attachment_path.is_empty());
 
-        let saved = persist_if_file_complete(
+        let PersistOutcome::Stored(Some(saved)) = persist_if_file_complete(
             &store,
             &plain_key,
             &dir,
@@ -1526,11 +1598,103 @@ mod tests {
                 payload: doubleslash_client::file_transfer::TransferPayload::Bytes(b"hi".to_vec()),
                 rel_path: "photo.jpg".to_owned(),
             },
-        )
-        .expect("saved");
+        ) else {
+            panic!("saved");
+        };
         let done = store.get_history(&key, 0).unwrap();
         assert_eq!(done.len(), 1, "the download fills in the offer's bubble");
         assert_eq!(done[0].attachment_path, saved);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wire transfer id is metadata. Directory components in it must not
+    /// choose where the bytes are written, and two copies of one attachment
+    /// name must both survive.
+    #[test]
+    fn a_hostile_transfer_id_cannot_leave_the_received_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "doubleslash-android-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = Identity::generate();
+        let store = ChatStore::open(&identity, Some(&dir.join("chat.db"))).unwrap();
+        let transfer_id = "../../outside\\..\\pwned";
+        let save = |id: &str, bytes: &[u8]| {
+            let event = ConnectionEvent::FileComplete {
+                transfer_id: id.to_owned(),
+                peer_id: "origin".to_owned(),
+                room_id: String::new(),
+                supernode_id: String::new(),
+                purpose: "file".to_owned(),
+                payload: doubleslash_client::file_transfer::TransferPayload::Bytes(bytes.to_vec()),
+                rel_path: "../secret.txt".to_owned(),
+            };
+            let PersistOutcome::Stored(Some(saved)) =
+                persist_if_file_complete(&store, &|peer, _| peer.to_owned(), &dir, "me", &event)
+            else {
+                panic!("saved");
+            };
+            saved
+        };
+        let first = save(transfer_id, b"secret");
+        let second = save("other-id", b"second");
+        let received = dir.join("received").canonicalize().unwrap();
+        for (saved, bytes) in [(&first, &b"secret"[..]), (&second, &b"second"[..])] {
+            let path = std::path::PathBuf::from(saved).canonicalize().unwrap();
+            assert!(path.starts_with(&received), "{path:?} escaped {received:?}");
+            assert_eq!(path.parent().unwrap(), received);
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.ends_with("-secret.txt"), "name was {name}");
+            assert!(!name.contains(transfer_id));
+            assert!(!name.contains('/') && !name.contains('\\'));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert_ne!(first, second);
+        let row = store
+            .get_by_id(&format!("xfer-{transfer_id}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.id, format!("xfer-{transfer_id}"));
+        assert_eq!(row.attachment_path, first);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full disk, or a `received` path that is not a directory, is a failed
+    /// download. The UI must not be told the transfer completed.
+    #[test]
+    fn a_failed_inline_save_is_a_failed_download() {
+        let dir = std::env::temp_dir().join(format!(
+            "doubleslash-android-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("received"), b"not a directory").unwrap();
+        let identity = Identity::generate();
+        let store = ChatStore::open(&identity, Some(&dir.join("chat.db"))).unwrap();
+        let event = ConnectionEvent::FileComplete {
+            transfer_id: "t-full".to_owned(),
+            peer_id: "origin".to_owned(),
+            room_id: String::new(),
+            supernode_id: String::new(),
+            purpose: "file".to_owned(),
+            payload: doubleslash_client::file_transfer::TransferPayload::Bytes(b"hi".to_vec()),
+            rel_path: "a.txt".to_owned(),
+        };
+        let outcome =
+            persist_if_file_complete(&store, &|peer, _| peer.to_owned(), &dir, "me", &event);
+        let payload = file_event_payload(&event, outcome).expect("event");
+        assert_eq!(payload["event"], "file_failed");
+        assert_eq!(payload["transfer_id"], "t-full");
+        assert_eq!(payload["retryable"], false);
+        let reason = payload["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("could not save the received file"),
+            "{reason}"
+        );
+        assert!(store.get_by_id("xfer-t-full").unwrap().is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

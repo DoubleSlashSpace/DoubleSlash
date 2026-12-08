@@ -787,14 +787,7 @@ fn pub_id_eq_headless(peer_id: &str, identity: &Identity) -> bool {
 
 #[cfg(not(feature = "qt-ui"))]
 fn headless_save_file(rel_path: &str, data: &[u8]) -> Option<String> {
-    let downloads = file_transfer::download_dir();
-    if std::fs::create_dir_all(&downloads).is_err() {
-        return None;
-    }
-    let dest =
-        file_transfer::unique_dest_path(&downloads, &file_transfer::safe_file_name(rel_path));
-    std::fs::write(&dest, data).ok()?;
-    Some(dest.to_string_lossy().into_owned())
+    file_transfer::save_inline_download(rel_path, data)
 }
 
 #[cfg(not(feature = "qt-ui"))]

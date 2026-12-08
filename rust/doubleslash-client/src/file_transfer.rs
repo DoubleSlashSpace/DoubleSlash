@@ -30,8 +30,8 @@
 //! replacing the offset calculation.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -108,6 +108,9 @@ const TRANSFER_IDLE_SECS: f64 = 3600.0;
 /// so a healthy pull sees data well inside this window. The same window covers
 /// a transfer that already has bytes and then goes quiet: that is an
 /// interruption, and the pull is asked again from the first missing chunk.
+/// A pull that already holds every chunk and is still waiting on COMPLETE
+/// uses the same window; the resume index is then `total_chunks`, which asks
+/// the sender for COMPLETE only.
 pub const PULL_ANSWER_TIMEOUT_SECS: f64 = 30.0;
 
 /// Automatic re-requests after silence before the transfer waits for the user.
@@ -473,12 +476,21 @@ impl InboundTransfer {
         }
     }
 
-    /// True when this pull has gone quiet with a hole still open.
+    /// Index to ask the sender for.
+    ///
+    /// The first hole, or `total_chunks` when every chunk is stored and only
+    /// COMPLETE is missing. Asking from 0 in that case would pull the file again.
+    fn resume_from_chunk(&self) -> usize {
+        self.first_missing().unwrap_or(self.total_chunks)
+    }
+
+    /// True when this pull has gone quiet.
+    ///
+    /// A pull that was never requested is not stalled. One that holds every
+    /// chunk and has not seen COMPLETE is: the sender answers
+    /// `from_chunk == total_chunks` with COMPLETE and no further bytes.
     fn is_stalled(&self, now: f64) -> bool {
         if self.resumable || self.state != TransferState::Transferring {
-            return false;
-        }
-        if self.first_missing().is_none() {
             return false;
         }
         let Some(requested) = self.pull_requested_at else {
@@ -1233,10 +1245,12 @@ impl FileTransferManager {
 
     /// Re-request pulls that have gone quiet, or give up once resume is exhausted.
     ///
-    /// The partial stays. A pull with no hole (every chunk stored, waiting on
-    /// COMPLETE, or never requested) is left alone. After [`MAX_AUTO_RESUME`]
-    /// quiet windows the transfer is `Failed` and [`Self::arm_retry`] can
-    /// start another cycle. The caller sends the resume frame or surfaces Retry.
+    /// The partial stays. A pull that was never requested is left alone. When
+    /// every chunk is stored and COMPLETE has not arrived, the resume index is
+    /// `total_chunks` so the sender emits COMPLETE only. After
+    /// [`MAX_AUTO_RESUME`] quiet windows the transfer is `Failed` and
+    /// [`Self::arm_retry`] can start another cycle. The caller sends the
+    /// resume frame or surfaces Retry.
     pub fn take_stalled_inbound(&mut self) -> Vec<InboundStall> {
         let now = unix_now_f64();
         let due: Vec<String> = self
@@ -1250,7 +1264,7 @@ impl FileTransferManager {
             let Some(x) = self.inbound.get_mut(&id) else {
                 continue;
             };
-            let from_chunk = x.first_missing().unwrap_or(0);
+            let from_chunk = x.resume_from_chunk();
             if x.resume_attempts >= MAX_AUTO_RESUME {
                 x.state = TransferState::Failed;
                 x.resumable = true;
@@ -1298,7 +1312,7 @@ impl FileTransferManager {
             peer_id: x.peer_id.clone(),
             room_id: x.room_id.clone(),
             supernode_id: x.supernode_id.clone(),
-            from_chunk: x.first_missing().unwrap_or(0),
+            from_chunk: x.resume_from_chunk(),
             attempt: 0,
         })
     }
@@ -2907,15 +2921,23 @@ fn is_reserved_device_name(stem: &str) -> bool {
     RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
 }
 
+/// How many `name`, `name (1)`, … candidates to try before giving up.
+const DEST_NAME_ATTEMPTS: u32 = 10_000;
+
 /// Create the sparse `.part` file a streaming transfer writes into.
 ///
-/// Keyed by `transfer_id` so two concurrent offers of the same filename cannot
-/// scribble over each other.
+/// The wire id is reduced to a single path component. It keeps two concurrent
+/// offers of the same filename apart, and it cannot add a directory.
 fn open_part_file(rel_path: &str, transfer_id: &str) -> std::io::Result<(File, PathBuf)> {
     let dir = download_dir();
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.{transfer_id}.part", safe_file_name(rel_path)));
-    let file = std::fs::OpenOptions::new()
+    let name = format!(
+        "{}.{}.part",
+        safe_file_name(rel_path),
+        transfer_id_filename_token(transfer_id)
+    );
+    let path = direct_child(&dir, &name)?;
+    let file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .read(true)
@@ -2924,56 +2946,232 @@ fn open_part_file(rel_path: &str, transfer_id: &str) -> std::io::Result<(File, P
     Ok((file, path))
 }
 
-/// Rename a verified `.part` file to its final, non-colliding name.
+/// Publish a verified `.part` file under the first name that does not exist.
+///
+/// The publish itself refuses to replace. Picking a free name and then
+/// renaming into it lets two processes save the same filename onto one path.
 fn promote_part_file(part: &Path, rel_path: &str) -> std::io::Result<PathBuf> {
     let dir = part
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(download_dir);
-    let dest = unique_dest_path(&dir, &safe_file_name(rel_path));
-    // A just-closed write is a favourite of antivirus scanners; a short
-    // retry covers the sharing-violation that otherwise fails a verified
-    // transfer on Windows.
-    let mut delay_ms = 25u64;
-    let mut last = std::fs::rename(part, &dest);
-    for _ in 0..3 {
-        if last.is_ok() {
-            break;
+    std::fs::create_dir_all(&dir)?;
+    let file_name = safe_file_name(rel_path);
+    let mut last = std::io::Error::new(ErrorKind::AlreadyExists, "no free download name");
+    for n in 0..DEST_NAME_ATTEMPTS {
+        let dest = direct_child(&dir, &dest_name_at(&file_name, n))?;
+        match publish_without_replace_retrying(part, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
         }
-        std::thread::sleep(Duration::from_millis(delay_ms));
-        delay_ms += 25;
-        last = std::fs::rename(part, &dest);
     }
-    last.map(|()| dest)
+    Err(last)
 }
 
-/// First free `name`, `name (1)`, `name (2)`… in `dir`.
-///
-/// Received files used to overwrite an existing file of the same name silently;
-/// two people sending `clip.mp4` would clobber each other.
-pub fn unique_dest_path(dir: &Path, file_name: &str) -> PathBuf {
-    let candidate = dir.join(file_name);
-    if !candidate.exists() {
-        return candidate;
+/// `name` for 0, then `name (1)`, `name (2)`, …
+fn dest_name_at(file_name: &str, n: u32) -> String {
+    if n == 0 {
+        return file_name.to_owned();
     }
     let path = Path::new(file_name);
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_name.to_owned());
-    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
-    for n in 1..10_000u32 {
-        let name = match &ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
+    match path.extension().map(|e| e.to_string_lossy().into_owned()) {
+        Some(ext) => format!("{stem} ({n}).{ext}"),
+        None => format!("{stem} ({n})"),
+    }
+}
+
+/// One path component derived from a wire transfer id.
+///
+/// Slashes, backslashes and colons in that id must not become directories or
+/// alternate data streams. The id itself stays the transfer's key.
+fn transfer_id_filename_token(transfer_id: &str) -> String {
+    let mut token = String::with_capacity(transfer_id.len());
+    for c in transfer_id.chars() {
+        if c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control() {
+            token.push('_');
+        } else {
+            token.push(c);
+        }
+    }
+    let token = token.trim_end_matches(['.', ' ']);
+    if token.is_empty() || token == "." || token == ".." {
+        "transfer".to_owned()
+    } else {
+        token.to_owned()
+    }
+}
+
+/// `dir/name` when `name` cannot be more than one normal path component.
+fn direct_child(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    if !is_direct_child_name(name) {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "download name is not a single path component",
+        ));
+    }
+    Ok(dir.join(name))
+}
+
+fn is_direct_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+}
+
+/// Link `from` onto `to` without replacing an existing file, then drop `from`.
+///
+/// A hard link fails when the destination exists, on both Windows and Unix.
+/// Where links are unavailable, the bytes are copied into a `create_new` file.
+fn publish_without_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            // The saved name already holds the bytes. A scanner can keep the
+            // `.part` name busy; that must not fail a verified download.
+            if let Err(e) = remove_sharing_retry(from) {
+                debug!(
+                    "[file] saved {} but could not remove {}: {e}",
+                    to.display(),
+                    from.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if hard_link_unavailable(&e) => copy_exclusive(from, to),
+        Err(e) => Err(e),
+    }
+}
+
+fn hard_link_unavailable(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::Unsupported | ErrorKind::CrossesDevices
+    )
+}
+
+fn copy_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut src = File::open(from)?;
+    let mut dst = OpenOptions::new().write(true).create_new(true).open(to)?;
+    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
+    drop(dst);
+    if let Err(e) = remove_sharing_retry(from) {
+        debug!(
+            "[file] saved {} but could not remove {}: {e}",
+            to.display(),
+            from.display()
+        );
+    }
+    Ok(())
+}
+
+/// A just-closed write is a favourite of antivirus scanners. A short retry
+/// covers the sharing violation that otherwise fails a verified transfer.
+fn publish_without_replace_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut delay_ms = 25u64;
+    let mut last = publish_without_replace(from, to);
+    for _ in 0..3 {
+        if last.is_ok()
+            || last
+                .as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::AlreadyExists)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms += 25;
+        last = publish_without_replace(from, to);
+    }
+    last
+}
+
+fn remove_sharing_retry(path: &Path) -> std::io::Result<()> {
+    let mut delay_ms = 25u64;
+    let mut last = std::fs::remove_file(path);
+    for _ in 0..3 {
+        if last.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms += 25;
+        last = std::fs::remove_file(path);
+    }
+    last
+}
+
+/// First free `name`, `name (1)`, `name (2)`… in `dir`.
+///
+/// This only looks. A writer that creates the file afterwards can share the
+/// path with another process. [`reserve_unique_file`] is the call that saves.
+pub fn unique_dest_path(dir: &Path, file_name: &str) -> PathBuf {
+    let file_name = safe_file_name(file_name);
+    for n in 0..DEST_NAME_ATTEMPTS {
+        let Ok(candidate) = direct_child(dir, &dest_name_at(&file_name, n)) else {
+            break;
         };
-        let candidate = dir.join(name);
         if !candidate.exists() {
             return candidate;
         }
     }
-    // Pathological: fall back to the plain name rather than looping forever.
-    dir.join(file_name)
+    dir.join(dest_name_at(&file_name, 0))
+}
+
+/// Create the first free name and return it open.
+///
+/// `create_new` is the reservation. Two processes that race this call cannot
+/// both win the same path. The file is empty until the caller writes it.
+pub fn reserve_unique_file(dir: &Path, file_name: &str) -> std::io::Result<(File, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let file_name = safe_file_name(file_name);
+    let mut last = std::io::Error::new(ErrorKind::AlreadyExists, "no free download name");
+    for n in 0..DEST_NAME_ATTEMPTS {
+        let candidate = direct_child(dir, &dest_name_at(&file_name, n))?;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Reserve a unique file in `dir` and write `data` into the open handle.
+///
+/// A failed write removes the reservation so an empty file is not left behind
+/// under the name the user expects to contain the download.
+pub fn write_unique_file(dir: &Path, file_name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    let (mut file, path) = reserve_unique_file(dir, file_name)?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Write an inline download into [`download_dir`] without replacing a file
+/// that is already there.
+pub fn save_inline_download(rel_path: &str, data: &[u8]) -> Option<String> {
+    match write_unique_file(&download_dir(), &safe_file_name(rel_path), data) {
+        Ok(path) => Some(path.to_string_lossy().into_owned()),
+        Err(e) => {
+            warn!("Failed to save received file '{rel_path}': {e}");
+            None
+        }
+    }
 }
 
 // ── Crypto helpers (wire-compatible with doubleslash-crypto::transfer) ───────────
@@ -4041,6 +4239,102 @@ mod tests {
         );
     }
 
+    /// Every chunk can arrive and COMPLETE can still be lost. The quiet window
+    /// asks the sender for completion only, at `total_chunks`, and Retry does
+    /// the same after the automatic resumes are spent.
+    #[test]
+    fn complete_missing_after_the_last_chunk_resumes_at_total_chunks() {
+        let mut receiver = FileTransferManager::new();
+        let total = 2usize;
+        let mut data = vec![1u8; CHUNK_SIZE];
+        data.extend(std::iter::repeat_n(2u8, 10));
+        let size = data.len();
+        let sha = sha256_hex(&data);
+        let tid = "tid-need-complete";
+        receiver.on_offer_received(
+            "sender", tid, "full.bin", &sha, size, total, "file", false, false, "",
+        );
+        receiver.accept_transfer_locally(tid);
+        receiver.on_chunk_bytes_received(tid, 0, vec![1u8; CHUNK_SIZE]);
+        let held = receiver.on_chunk_bytes_received(tid, 1, vec![2u8; 10]);
+        assert!(
+            !held
+                .iter()
+                .any(|ev| matches!(ev, TransferEvent::Complete { .. })),
+            "the last chunk does not finish the transfer without COMPLETE"
+        );
+        assert!(
+            receiver.take_stalled_inbound().is_empty(),
+            "the last chunk just arrived, so the quiet window is fresh"
+        );
+
+        receiver.test_backdate_pull(tid, PULL_ANSWER_TIMEOUT_SECS + 1.0);
+        match receiver.take_stalled_inbound().as_slice() {
+            [InboundStall::Resume(resume)] => {
+                assert_eq!(resume.from_chunk, total);
+                assert_eq!(resume.attempt, 1);
+            }
+            other => panic!("expected a completion-only resume, got {other:?}"),
+        }
+
+        for attempt in 2..=MAX_AUTO_RESUME {
+            receiver.test_backdate_pull(tid, PULL_ANSWER_TIMEOUT_SECS + 1.0);
+            match receiver.take_stalled_inbound().as_slice() {
+                [InboundStall::Resume(resume)] => {
+                    assert_eq!(resume.from_chunk, total);
+                    assert_eq!(resume.attempt, attempt);
+                }
+                other => panic!("attempt {attempt} should still ask for COMPLETE, got {other:?}"),
+            }
+        }
+        receiver.test_backdate_pull(tid, PULL_ANSWER_TIMEOUT_SECS + 1.0);
+        match receiver.take_stalled_inbound().as_slice() {
+            [InboundStall::GiveUp { transfer_id, .. }] => assert_eq!(transfer_id, tid),
+            other => panic!("the next stall waits for Retry, got {other:?}"),
+        }
+        let retry = receiver.arm_retry(tid).expect("Retry starts another cycle");
+        assert_eq!(retry.from_chunk, total);
+
+        // The sender answers that index with COMPLETE and no chunks.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.bin");
+        std::fs::write(&path, &data).unwrap();
+        let mut sender = FileTransferManager::new();
+        let (sid, _) = sender
+            .offer_file_from_path("peer", "full.bin", &path, "file", false)
+            .unwrap();
+        assert_eq!(sender.outbound.get(&sid).unwrap().total_chunks, total);
+        let evs = sender.on_transfer_accepted_from(&sid, Some(total));
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                TransferEvent::SendMessage {
+                    message_type: MessageType::FileTransferComplete,
+                    ..
+                }
+            )),
+            "resume at total_chunks emits COMPLETE: {evs:?}"
+        );
+        assert!(
+            evs.iter().all(|ev| !matches!(
+                ev,
+                TransferEvent::SendMessage {
+                    message_type: MessageType::FileTransferChunk,
+                    ..
+                }
+            )),
+            "resume at total_chunks sends no chunks: {evs:?}"
+        );
+
+        // And the receiver, which still holds every chunk, finishes on that COMPLETE.
+        let done = receiver.on_complete_received(tid);
+        assert!(
+            done.iter()
+                .any(|ev| matches!(ev, TransferEvent::Complete { .. })),
+            "COMPLETE after a full payload finishes the transfer: {done:?}"
+        );
+    }
+
     /// The index we ask for is the first hole, even when a later chunk arrived.
     #[test]
     fn resume_starts_at_the_first_missing_chunk() {
@@ -4115,6 +4409,103 @@ mod tests {
         std::fs::write(&first, b"x").unwrap();
         let second = unique_dest_path(dir.path(), "clip.mp4");
         assert_eq!(second.file_name().unwrap(), "clip (1).mp4");
+    }
+
+    /// The reservation is the create. Both calls own a file before either writes.
+    #[test]
+    fn reserve_unique_file_claims_distinct_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file_a, path_a) = reserve_unique_file(dir.path(), "clip.mp4").unwrap();
+        let (file_b, path_b) = reserve_unique_file(dir.path(), "clip.mp4").unwrap();
+        drop(file_a);
+        drop(file_b);
+        assert_ne!(path_a, path_b);
+        assert_eq!(std::fs::read(&path_a).unwrap(), b"");
+        assert_eq!(path_b.file_name().unwrap(), "clip (1).mp4");
+        assert!(path_a.starts_with(dir.path()));
+        assert!(path_b.starts_with(dir.path()));
+    }
+
+    /// Two savers of one filename must both keep their bytes.
+    #[test]
+    fn simultaneous_inline_saves_keep_both_payloads() {
+        let name = format!("both-{}.bin", Uuid::new_v4().simple());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for payload in [b"one".to_vec(), b"two".to_vec()] {
+            let barrier = barrier.clone();
+            let name = name.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let path = save_inline_download(&name, &payload).expect("saved");
+                (path, payload)
+            }));
+        }
+        let saved: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_ne!(saved[0].0, saved[1].0);
+        let mut bodies: Vec<Vec<u8>> = saved
+            .iter()
+            .map(|(path, _)| std::fs::read(path).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, vec![b"one".to_vec(), b"two".to_vec()]);
+        for (path, _) in &saved {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Promoting a verified partial must not replace a file already at that name.
+    #[test]
+    fn promote_does_not_replace_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("clip.mp4");
+        std::fs::write(&existing, b"keep").unwrap();
+        let part = dir.path().join("clip.mp4.tid.part");
+        std::fs::write(&part, b"new-bytes").unwrap();
+        let dest = promote_part_file(&part, "clip.mp4").unwrap();
+        assert_eq!(dest.file_name().unwrap(), "clip (1).mp4");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new-bytes");
+        assert!(!part.exists(), "the .part name is dropped after publish");
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// A sender-chosen transfer id is not a path. The `.part` file stays in
+    /// the download directory even when the id contains directory components.
+    #[test]
+    fn hostile_transfer_id_stays_inside_the_download_dir() {
+        let mut receiver = FileTransferManager::new();
+        let size = INLINE_MAX + CHUNK_SIZE;
+        let tid = "../../outside\\..\\pwned:stream";
+        let evs = receiver.on_offer_received(
+            "sender",
+            tid,
+            "note.bin",
+            &"ab".repeat(32),
+            size,
+            size.div_ceil(CHUNK_SIZE),
+            "file",
+            false,
+            false,
+            "",
+        );
+        assert_eq!(
+            reject_reason(&evs),
+            None,
+            "a hostile id is still a transfer"
+        );
+        let dir = download_dir().canonicalize().unwrap();
+        let expected = dir.join(format!("note.bin.{}.part", transfer_id_filename_token(tid)));
+        let part = expected.canonicalize().expect("part file exists");
+        assert!(part.starts_with(&dir), "{part:?} escaped {dir:?}");
+        assert_eq!(part.parent().unwrap(), dir);
+        let file_name = part.file_name().unwrap().to_string_lossy();
+        assert!(
+            !file_name.contains('/') && !file_name.contains('\\') && !file_name.contains(':'),
+            "the wire id must not contribute a path separator: {file_name}"
+        );
+        receiver.discard_inbound(tid);
+        assert!(!expected.exists(), "declining removes the part file");
     }
 
     /// Room offers used to put the room id (`default`) in `Offered.peer_id`,

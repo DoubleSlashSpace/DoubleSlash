@@ -1778,9 +1778,10 @@ impl ConnectionManager {
     /// Re-ask for inbound transfers that have gone quiet, then wait on Retry.
     ///
     /// Covers 1:1 and room pulls. The first [`MAX_AUTO_RESUME`] quiet windows
-    /// send `resume_from` at the first missing chunk and keep the partial.
-    /// The next one surfaces a retryable failure. A hard failure still
-    /// discards its partial on its own path.
+    /// send `resume_from` at the first missing chunk, or at `total_chunks`
+    /// when every byte is stored and COMPLETE never arrived, and keep the
+    /// partial. The next one surfaces a retryable failure. A hard failure
+    /// still discards its partial on its own path.
     pub(super) async fn resume_interrupted_transfers(&mut self) {
         for room in [false, true] {
             let stalls = if room {

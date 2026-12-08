@@ -1479,8 +1479,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * path, which stop the core without going through the ViewModel. Theme
      * and audio prefs live in [AppSettings], so they have to be copied back
      * onto a fresh [AppState] or a disconnect would also reset the theme.
+     * A voice join still waiting on admission is dropped too: the roster that
+     * arrives after the next unlock must not open the microphone.
      */
     private fun resetUiToLocked() {
+        pendingVoiceJoin = null
         IncomingCallNotifier.cancel(getApplication())
         RoomMessageNotifier.cancelAll(getApplication())
         CameraCapture.stop()

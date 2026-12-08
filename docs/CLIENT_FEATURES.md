@@ -379,8 +379,10 @@ meet it.
   feature registry, direct (`core.file.v1`) and room (`room.file.v1`) paths.
   Room files are advertised then pulled rather than pushed. The originator
   refuses a request for an offer it withdrew or let expire. A pull that goes
-  30 seconds without a chunk re-asks from the first missing chunk, keeping
-  bytes already stored, up to three times. The next quiet window keeps the
+  30 seconds without a chunk re-asks from the first missing chunk. When every
+  chunk is already stored and COMPLETE has not arrived, the re-ask uses
+  `total_chunks` and the sender answers with COMPLETE only. The
+  bytes already stored are kept, up to three times. The next quiet window keeps the
   partial and offers Retry (`retryFile` / `file.retry`), which starts another
   cycle. Hash, size, and protocol failures still discard the partial.
   Active transfers use an idle timeout rather than the offer's one-hour age;
