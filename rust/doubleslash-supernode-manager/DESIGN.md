@@ -37,8 +37,9 @@ Passwords remain transient. Neither store is a first-party identity backend.
 Each remote instance has a data directory, templated systemd unit/drop-in and
 its own relay/signaling ports. A cluster adds a member-restricted UDP link.
 Instances share the install root's selected binary. Node identity, peer state,
-endpoint mailbox and invite remain persistent; SFU room hosting and participant
-payloads do not become disk state. There is no `sfu_rooms.json`.
+endpoint mailbox, access grants, invite, and operator portal assets remain
+persistent; SFU room hosting and participant payloads do not become disk state.
+There is no `sfu_rooms.json`.
 
 CLI/TUI work runs asynchronously. Client callers must not block a connection
 manager loop waiting for an event that loop processes. Fake transports cover

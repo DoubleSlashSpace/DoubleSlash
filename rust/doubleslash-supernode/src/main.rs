@@ -11,6 +11,7 @@ mod identity;
 mod manifest;
 mod network_bind;
 mod peer_store;
+mod persist;
 mod protocol;
 mod relay;
 mod sfu;
@@ -214,6 +215,9 @@ struct SupernodeState {
     ticket_expiry: RwLock<HashMap<String, f64>>,
     /// peer_id → raw ENDPOINT_UPDATE message
     endpoint_mailbox: RwLock<HashMap<String, String>>,
+    /// False when `supernode_endpoints.json` exists but could not be read.
+    /// Saves must not replace it; a rolled-back binary may still understand it.
+    endpoint_mailbox_persist: bool,
     /// Pending hole-punch registrations: (peer_a, peer_b) canonical key → PunchRegistration
     pending_punches: RwLock<HashMap<(String, String), PunchRegistration>>,
     /// Capabilities advertised in `SUPERNODE_INFO`.
@@ -1730,10 +1734,13 @@ impl SupernodeState {
 
     /// Store endpoint update in mailbox, persist to disk.
     fn on_endpoint_update(&self, sender: &str, raw: &str) {
-        self.endpoint_mailbox
-            .write()
-            .insert(sender.to_string(), raw.to_string());
-        self.save_endpoint_mailbox();
+        remember_endpoint(
+            &self.endpoint_mailbox,
+            self.endpoint_mailbox_persist,
+            &self.config.data_dir.join("supernode_endpoints.json"),
+            sender,
+            raw,
+        );
     }
 
     /// Replay stored endpoint updates to a reconnecting peer.
@@ -1747,46 +1754,31 @@ impl SupernodeState {
         }
     }
 
-    /// Persist endpoint mailbox to disk.
-    fn save_endpoint_mailbox(&self) {
-        let path = self.config.data_dir.join("supernode_endpoints.json");
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let mailbox = self.endpoint_mailbox.read();
-        let entries: Vec<serde_json::Value> = mailbox
-            .iter()
-            .map(|(peer_id, raw)| {
-                json!({
-                    "peer_id": peer_id,
-                    "raw": raw,
-                    "stored_at": now,
-                })
-            })
-            .collect();
-        drop(mailbox);
-        if let Ok(data) = serde_json::to_string_pretty(&entries) {
-            if let Err(e) = std::fs::write(&path, data) {
-                warn!("Failed to save endpoint mailbox: {}", e);
-            }
-        }
-    }
-
     /// Load endpoint mailbox from disk (filtering entries older than 24h).
     /// Expects a JSON array of `{peer_id, raw, stored_at}`.
-    fn load_endpoint_mailbox(data_dir: &std::path::Path) -> HashMap<String, String> {
+    ///
+    /// The bool is whether a later save may replace the file. A missing file
+    /// may be created. An existing file that cannot be read stays where it
+    /// is, so a deploy of a build that cannot parse it can still roll back.
+    fn load_endpoint_mailbox(data_dir: &std::path::Path) -> (HashMap<String, String>, bool) {
         let path = data_dir.join("supernode_endpoints.json");
         let mut result = HashMap::new();
         let data = match std::fs::read_to_string(&path) {
             Ok(d) => d,
-            Err(_) => return result,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (result, true),
+            Err(e) => {
+                warn!(
+                    "Failed to read endpoint mailbox {}: {e}; leaving the file in place",
+                    path.display()
+                );
+                return (result, false);
+            }
         };
         let parsed: serde_json::Value = match serde_json::from_str(&data) {
             Ok(v) => v,
             Err(e) => {
-                warn!("Failed to parse endpoint mailbox: {}", e);
-                return result;
+                warn!("Failed to parse endpoint mailbox: {e}; leaving the file in place");
+                return (result, false);
             }
         };
         let now = SystemTime::now()
@@ -1795,8 +1787,10 @@ impl SupernodeState {
             .as_secs_f64();
 
         let Some(entries) = parsed.as_array() else {
-            warn!("Unexpected endpoint mailbox format (expected JSON array)");
-            return result;
+            warn!(
+                "Unexpected endpoint mailbox format (expected JSON array); leaving the file in place"
+            );
+            return (result, false);
         };
         for entry in entries {
             let peer_id = entry.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1815,7 +1809,7 @@ impl SupernodeState {
         }
 
         info!("Loaded {} endpoint mailbox entries", result.len());
-        result
+        (result, true)
     }
 
     /// Cluster information for the portal. Returns `null` when standalone.
@@ -3940,7 +3934,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // Load endpoint mailbox from disk
-    let endpoint_mailbox = SupernodeState::load_endpoint_mailbox(&config.data_dir);
+    let (endpoint_mailbox, endpoint_mailbox_persist) =
+        SupernodeState::load_endpoint_mailbox(&config.data_dir);
 
     // Signaling server
     let signaling = SignalingServer::new(identity.public_id());
@@ -3984,6 +3979,7 @@ async fn main() -> anyhow::Result<()> {
             start_time: Instant::now(),
             ticket_expiry: RwLock::new(HashMap::new()),
             endpoint_mailbox: RwLock::new(endpoint_mailbox),
+            endpoint_mailbox_persist,
             pending_punches: RwLock::new(HashMap::new()),
             features: Arc::clone(&features),
             sfu_room_policy: manifest::sfu_room_creation_policy(&features),
@@ -4169,10 +4165,11 @@ async fn main() -> anyhow::Result<()> {
                 })
             };
             relay.set_bidi_hook(hook);
-            // Ensure the asset roots exist and seed default index pages so
-            // the portal has something to show out of the box. Files are
-            // only written if they do not already exist so operator
-            // customisations are never overwritten.
+            // Seed built-in portal pages that are missing, and refresh one
+            // only while it is still the copy a previous start wrote. An
+            // operator edit, and any other file under web/ or games/, stays
+            // across this restart. Deploy restarts the process; it must not
+            // put the stock page back over that edit.
             seed_web_defaults(&state.config.data_dir);
             info!(
                 "[features] web.host.app.v1 serving assets from {}/web/, {}/games/ (seven portal demos) and {}/web-sdk/",
@@ -4453,11 +4450,55 @@ fn check_ticket_renewals(state: &SupernodeState) {
     }
 }
 
-/// Seed or update the system-owned portal apps in `data_dir`.
+/// Write `mailbox` over `path` without truncating the live file first.
+fn write_endpoint_mailbox(path: &std::path::Path, mailbox: &HashMap<String, String>) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let entries: Vec<serde_json::Value> = mailbox
+        .iter()
+        .map(|(peer_id, raw)| {
+            json!({
+                "peer_id": peer_id,
+                "raw": raw,
+                "stored_at": now,
+            })
+        })
+        .collect();
+    match serde_json::to_vec_pretty(&entries) {
+        Ok(data) => {
+            if let Err(e) = crate::persist::replace_file(path, &data) {
+                warn!("Failed to save endpoint mailbox: {e}");
+            }
+        }
+        Err(e) => warn!("Failed to save endpoint mailbox: {e}"),
+    }
+}
+
+/// Remember one endpoint and persist the whole mailbox before releasing `slot`.
+fn remember_endpoint(
+    slot: &RwLock<HashMap<String, String>>,
+    persist: bool,
+    path: &std::path::Path,
+    peer: &str,
+    raw: &str,
+) {
+    let mut mailbox = slot.write();
+    mailbox.insert(peer.to_string(), raw.to_string());
+    if persist {
+        write_endpoint_mailbox(path, &mailbox);
+    }
+}
+
+/// Seed built-in portal apps in `data_dir`.
 ///
 /// Files are embedded at compile time with `include_str!` so the binary
-/// is self-contained. Built-in assets update when their contents change;
-/// operator apps under other slugs are not touched.
+/// is self-contained. A built-in file is written when it is missing, and
+/// replaced when it is still the copy recorded in `.portal-seed.json`.
+/// Anything else — an operator edit of a built-in name, or a file under
+/// another slug — is left in place. Delete a built-in file to take the
+/// copy shipped in this binary.
 ///
 /// Directory layout seeded:
 /// ```text
@@ -4522,10 +4563,7 @@ fn seed_web_defaults(data_dir: &std::path::Path) {
         &["games", "brick-breaker"],
     ];
 
-    // Always-overwrite: all system-owned files must stay current with the
-    // binary.  Content is compared first so unchanged files are not touched.
-    // Operators add their own games under a different slug — they never
-    // customise these first-party files directly.
+    // Built-in paths. Operator files use other names and are never listed here.
     let always_update: &[(&[&str], &str)] = &[
         (&["web", "index.html"], PORTAL_HTML),
         // Standalone access portal (TOS / gate) — separate from the full portal.
@@ -4607,8 +4645,6 @@ fn seed_web_defaults(data_dir: &std::path::Path) {
         ),
     ];
 
-    // No write-if-missing seeds remain; all built-in files are above.
-
     for parts in dirs {
         let full = data_dir.join(parts.iter().collect::<std::path::PathBuf>());
         if !full.exists() {
@@ -4618,21 +4654,207 @@ fn seed_web_defaults(data_dir: &std::path::Path) {
         }
     }
 
+    let record_path = data_dir.join(".portal-seed.json");
+    let mut record = load_portal_seed(&record_path);
+    let mut record_changed = false;
+
     for (parts, content) in always_update {
+        let rel = parts.join("/");
         let full = data_dir.join(parts.iter().collect::<std::path::PathBuf>());
-        if let Some(parent) = full.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::read_to_string(&full) {
-            Ok(existing) if existing == *content => {} // unchanged — skip the write
-            _ => {
-                if let Err(e) = std::fs::write(&full, content.as_bytes()) {
-                    warn!("[seed] could not write {}: {e}", full.display());
-                } else {
-                    info!("[seed] updated {}", full.display());
+        let embedded = content.as_bytes();
+        let recorded = record.files.get(&rel).map(String::as_str);
+        let existing = match std::fs::read(&full) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warn!(
+                    "[seed] leaving {} unread so an operator copy is not replaced: {e}",
+                    full.display()
+                );
+                continue;
+            }
+        };
+        match seed_write(existing.as_deref(), embedded, recorded) {
+            SeedWrite::Keep => {
+                let hash = sha256_hex(embedded);
+                if existing.as_deref() == Some(embedded) && recorded != Some(hash.as_str()) {
+                    record.files.insert(rel, hash);
+                    record_changed = true;
+                }
+            }
+            SeedWrite::Replace => {
+                if let Some(parent) = full.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match crate::persist::replace_file(&full, embedded) {
+                    Ok(()) => {
+                        record.files.insert(rel, sha256_hex(embedded));
+                        record_changed = true;
+                        info!("[seed] updated {}", full.display());
+                    }
+                    Err(e) => warn!("[seed] could not write {}: {e}", full.display()),
                 }
             }
         }
+    }
+
+    if record_changed {
+        match serde_json::to_vec_pretty(&record) {
+            Ok(bytes) => {
+                if let Err(e) = crate::persist::replace_file(&record_path, &bytes) {
+                    warn!("[seed] could not record portal seed: {e}");
+                }
+            }
+            Err(e) => warn!("[seed] could not record portal seed: {e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedWrite {
+    /// Missing, or still the copy this node last wrote and the binary has a newer one.
+    Replace,
+    /// Operator edit, unrecorded existing bytes, or already the embedded copy.
+    Keep,
+}
+
+/// `recorded` is the sha256 of the bytes a previous start wrote for this path.
+fn seed_write(existing: Option<&[u8]>, embedded: &[u8], recorded: Option<&str>) -> SeedWrite {
+    match existing {
+        None => SeedWrite::Replace,
+        Some(bytes) if bytes == embedded => SeedWrite::Keep,
+        Some(bytes) => {
+            let hash = sha256_hex(bytes);
+            if recorded == Some(hash.as_str()) {
+                SeedWrite::Replace
+            } else {
+                SeedWrite::Keep
+            }
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct PortalSeedRecord {
+    version: u32,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+fn load_portal_seed(path: &std::path::Path) -> PortalSeedRecord {
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return PortalSeedRecord {
+            version: 1,
+            files: std::collections::BTreeMap::new(),
+        };
+    };
+    serde_json::from_str(&data).unwrap_or(PortalSeedRecord {
+        version: 1,
+        files: std::collections::BTreeMap::new(),
+    })
+}
+
+#[cfg(test)]
+mod deployment_persist_tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ds-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn seed_write_replaces_only_a_missing_or_owned_file() {
+        assert_eq!(seed_write(None, b"new", None), SeedWrite::Replace);
+        assert_eq!(seed_write(Some(b"new"), b"new", None), SeedWrite::Keep);
+        let owned = sha256_hex(b"old");
+        assert_eq!(
+            seed_write(Some(b"old"), b"new", Some(&owned)),
+            SeedWrite::Replace
+        );
+        assert_eq!(seed_write(Some(b"operator"), b"new", None), SeedWrite::Keep);
+        assert_eq!(
+            seed_write(Some(b"operator"), b"new", Some(&owned)),
+            SeedWrite::Keep
+        );
+    }
+
+    #[test]
+    fn seeding_keeps_operator_edits_and_other_files() {
+        let dir = tempdir("seed");
+        let custom = dir.join("games").join("my-app").join("index.html");
+        std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::fs::write(&custom, b"operator app").unwrap();
+
+        seed_web_defaults(&dir);
+        let portal = dir.join("web").join("index.html");
+        assert!(portal.is_file());
+        let stock = std::fs::read(&portal).unwrap();
+        std::fs::write(&portal, b"operator portal").unwrap();
+        std::fs::write(&custom, b"operator app").unwrap();
+
+        seed_web_defaults(&dir);
+        assert_eq!(std::fs::read(&portal).unwrap(), b"operator portal");
+        assert_eq!(std::fs::read(&custom).unwrap(), b"operator app");
+        // The stock page is still what a deleted file comes back as.
+        std::fs::remove_file(&portal).unwrap();
+        seed_web_defaults(&dir);
+        assert_eq!(std::fs::read(&portal).unwrap(), stock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_endpoint_updates_all_survive_a_restart() {
+        let dir = tempdir("mailbox");
+        let path = dir.join("supernode_endpoints.json");
+        let slot = RwLock::new(HashMap::new());
+        std::thread::scope(|scope| {
+            for n in 0..32 {
+                let slot = &slot;
+                let path = &path;
+                scope.spawn(move || {
+                    remember_endpoint(
+                        slot,
+                        true,
+                        path,
+                        &format!("peer-{n}"),
+                        &format!("{{\"n\":{n}}}"),
+                    );
+                });
+            }
+        });
+        let (loaded, persist) = SupernodeState::load_endpoint_mailbox(&dir);
+        assert!(persist);
+        for n in 0..32 {
+            let raw = format!("{{\"n\":{n}}}");
+            assert_eq!(loaded.get(&format!("peer-{n}")), Some(&raw));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_mailbox_is_not_replaced() {
+        let dir = tempdir("mailbox-bad");
+        let path = dir.join("supernode_endpoints.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let (loaded, persist) = SupernodeState::load_endpoint_mailbox(&dir);
+        assert!(loaded.is_empty());
+        assert!(!persist);
+        let slot = RwLock::new(loaded);
+        remember_endpoint(&slot, persist, &path, "peer-1", "{\"n\":1}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

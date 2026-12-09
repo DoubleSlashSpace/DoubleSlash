@@ -156,7 +156,7 @@ params = { allow_public_rooms = false, allow_private_rooms = true }
 - `web.host.app.v1` ships enabled by default: portal pages for desktop Qt WebEngine and Android WebView (`d://` scheme over QUIC bidi streams).
 - `game.relay.v1`: opaque game-session datagram fan-out on the identity QUIC relay (fixed channel tag). Games open only from the native portal — **no public HTTP/WebTransport port, no TLS certs**.
 - Opaque forwarding does not provide application encryption. The SDK does not seal game payloads against the relay; an app needing that confidentiality must add it. Demo state lives in open pages, not a node cache. See the [portal app guide](../games/README.md).
-- Static assets live in `<data_dir>/web/` and `<data_dir>/games/<slug>/` (seeded by the binary).
+- Static assets live in `<data_dir>/web/` and `<data_dir>/games/<slug>/`. The binary seeds a built-in page when the file is missing, and refreshes it only while it still matches the copy recorded in `<data_dir>/.portal-seed.json`. An edited file, and any other file in those directories, stays across restart and redeploy. Delete a built-in file to take the copy shipped in the running binary.
 
 ### Plugin / Bespoke Modules (`x.<vendor>.*`)
 - Native cdylib plugins are loaded at startup from paths declared in the manifest.

@@ -9,8 +9,8 @@ const UNIT_DROPIN_FILENAME: &str = "override.conf";
 /// Shared templated unit — no per-instance ports or data dir (those live in drop-ins).
 ///
 /// The sandbox leaves the node able to write only under `data_root`, which is
-/// where it keeps everything (identity, peers, portal assets, the endpoint
-/// mailbox). Its ports are unprivileged, so it needs no capabilities.
+/// where it keeps everything (identity, peers, portal assets, access grants,
+/// and the endpoint mailbox). Its ports are unprivileged, so it needs no capabilities.
 /// `AF_NETLINK` stays allowed for interface address discovery.
 pub fn render_unit_template(layout: &InstanceLayout, defaults: &Defaults) -> String {
     format!(

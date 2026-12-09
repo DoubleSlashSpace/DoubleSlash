@@ -78,7 +78,12 @@ impl GrantStore {
         }
     }
 
-    fn save(&self) {
+    /// Persist `granted` before its write guard is dropped.
+    ///
+    /// A deploy restarts the node and the peers come back together. Saving
+    /// after the lock is released lets one of those overlapping writes put
+    /// an older snapshot back on disk and drop a grant the file already held.
+    fn write_locked(&self, granted: &HashSet<String>) {
         let Some(path) = self.path.as_ref() else {
             return;
         };
@@ -88,23 +93,26 @@ impl GrantStore {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
-            granted: self.granted.read().iter().cloned().collect(),
+            granted: granted.iter().cloned().collect(),
         };
-        let write = serde_json::to_string_pretty(&file)
-            .map_err(std::io::Error::other)
-            .and_then(|json| {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+        match serde_json::to_vec_pretty(&file) {
+            Ok(bytes) => {
+                if let Err(error) = crate::persist::replace_file(path, &bytes) {
+                    // Losing the write means this grant reverts on restart,
+                    // which is the old behaviour — worth a warning, not a
+                    // failed grant. The previous file is still in place.
+                    warn!(
+                        "[access] could not persist grants to {}: {error}",
+                        path.display()
+                    );
                 }
-                std::fs::write(path, json)
-            });
-        if let Err(error) = write {
-            // Losing the write means this grant reverts on restart, which is
-            // the old behaviour — worth a warning, not a failed grant.
-            warn!(
-                "[access] could not persist grants to {}: {error}",
-                path.display()
-            );
+            }
+            Err(error) => {
+                warn!(
+                    "[access] could not persist grants to {}: {error}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -115,10 +123,11 @@ impl GrantStore {
     /// Record a grant and persist it. Idempotent: re-granting an already
     /// granted peer does not rewrite the file.
     pub fn insert(&self, peer_id: &str) {
-        if !self.granted.write().insert(peer_id.to_string()) {
+        let mut granted = self.granted.write();
+        if !granted.insert(peer_id.to_string()) {
             return;
         }
-        self.save();
+        self.write_locked(&granted);
     }
 }
 
@@ -527,6 +536,31 @@ mod tests {
         let reloaded = OpenAccessController::with_store(&path);
         assert!(reloaded.check_access("guest-1"));
         assert!(!reloaded.check_access("never-granted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_grants_all_survive_on_disk() {
+        // The bug this guards: a deploy restarts the node and every peer
+        // who still needs the gate is granted together. Each save used to
+        // snapshot the set, drop the lock, then write. A slower snapshot
+        // landed last and the file lost grants it had already stored.
+        let dir = fresh_dir("overlap");
+        let path = dir.join("access_grants_open.json");
+        let ac = std::sync::Arc::new(OpenAccessController::with_store(&path));
+        std::thread::scope(|scope| {
+            for n in 0..32 {
+                let ac = std::sync::Arc::clone(&ac);
+                scope.spawn(move || ac.on_peer_granted(&format!("guest-{n}")));
+            }
+        });
+        let reloaded = OpenAccessController::with_store(&path);
+        for n in 0..32 {
+            assert!(
+                reloaded.check_access(&format!("guest-{n}")),
+                "guest-{n} missing after overlapping grants"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

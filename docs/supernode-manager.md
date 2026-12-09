@@ -115,16 +115,17 @@ Each instance gets `{data_root}/{id}` through `DOUBLESLASH_HOME`, a
 Instances share `{install_root}/bin/current` pointing to a versioned binary.
 Install uploads distribution notices before promoting the executable, renders
 manifest/unit/drop-in files, reloads systemd, applies selected firewall rules,
-enables the unit and restarts it. It preserves identity, peer state and the
-endpoint mailbox. Reinstall is not a rollback-checked update.
+enables the unit and restarts it. It preserves identity, peer state, the
+endpoint mailbox, access grants, and operator portal assets. Reinstall is not a rollback-checked update.
 
 | State | Ownership / lifetime |
 |---|---|
 | `identity.json`, `peers.json`, `supernode_endpoints.json` | Node persistent state; preserve across redeploy |
+| `access_grants_open.json`, `access_grants_tos.json`, `access_grants_ad.json`, `access_grants_code.json` | Peers who passed that gate; preserve across redeploy |
 | `reusable_invite.json` | Node invite, read through the manager |
 | `supernode.toml` | Rendered configuration; runtime applies bind/access/feature/cluster settings |
 | `identity_file` inventory/manifest field | Descriptive only; runtime still loads `identity.json` |
-| `web/`, `games/` | Operator assets and seeded built-in portal apps |
+| `web/`, `games/` | Operator assets. Built-in pages are seeded when missing and replaced only while they still match the last copy this node wrote |
 | SFU room definitions and participant payloads | Memory-only hosting; client-owned definitions/history; no `sfu_rooms.json` |
 
 Configuration and plugin changes require restart. The unit has no capabilities,

@@ -324,7 +324,7 @@ Restore from the unlock screen using the backup password and choose a new local 
 
 Keep the backup and its password separately. There is no account-recovery service. An `identity.dat` copy alone still needs its original unlock credentials and does not include history or attachments.
 
-Supernodes separately persist their identity, peer records, reusable invite, endpoint mailbox, and operator configuration. Room hosting remains ephemeral; room definitions and chat history belong to clients.
+Supernodes separately persist their identity, peer records, reusable invite, endpoint mailbox, access grants, and operator portal assets. Redeploying the node leaves those in place. Room hosting remains ephemeral; room definitions and chat history belong to clients.
 
 ## Privacy Policy
 
