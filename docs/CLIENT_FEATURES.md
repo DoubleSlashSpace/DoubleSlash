@@ -385,6 +385,8 @@ meet it.
   bytes already stored are kept, up to three times. The next quiet window keeps the
   partial and offers Retry (`retryFile` / `file.retry`), which starts another
   cycle. Hash, size, and protocol failures still discard the partial.
+  Each streamed download creates a separate `.part` file in the download
+  directory, including when two local profiles receive the same offer.
   Active transfers use an idle timeout rather than the offer's one-hour age;
   decompression and reconstructed delta output remain capped at 8 MiB.
 * **Desktop** — `sendFile`, `acceptFile`, `rejectFile`, `retryFile`,

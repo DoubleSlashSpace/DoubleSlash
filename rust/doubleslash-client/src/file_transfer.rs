@@ -1862,7 +1862,7 @@ impl FileTransferManager {
         // file; a compressed or delta payload must stay in memory because its
         // chunk offsets do not map to file offsets.
         let sink = if size > INLINE_MAX && !compressed && !is_delta {
-            match open_part_file(rel_path, transfer_id) {
+            match open_part_file() {
                 Ok((file, path)) => TransferSink::PartFile {
                     file: Some(file),
                     path,
@@ -2926,24 +2926,17 @@ const DEST_NAME_ATTEMPTS: u32 = 10_000;
 
 /// Create the sparse `.part` file a streaming transfer writes into.
 ///
-/// The wire id is reduced to a single path component. It keeps two concurrent
-/// offers of the same filename apart, and it cannot add a directory.
-fn open_part_file(rel_path: &str, transfer_id: &str) -> std::io::Result<(File, PathBuf)> {
+/// Reserve a fresh local path for every receiver, including profiles that
+/// share Downloads and receive the same offer. The transfer owns cleanup.
+fn open_part_file() -> std::io::Result<(File, PathBuf)> {
     let dir = download_dir();
     std::fs::create_dir_all(&dir)?;
-    let name = format!(
-        "{}.{}.part",
-        safe_file_name(rel_path),
-        transfer_id_filename_token(transfer_id)
-    );
-    let path = direct_child(&dir, &name)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(&path)?;
-    Ok((file, path))
+    tempfile::Builder::new()
+        .prefix("doubleslash-")
+        .suffix(".part")
+        .tempfile_in(dir)?
+        .keep()
+        .map_err(|err| err.error)
 }
 
 /// Publish a verified `.part` file under the first name that does not exist.
@@ -2982,27 +2975,6 @@ fn dest_name_at(file_name: &str, n: u32) -> String {
     match path.extension().map(|e| e.to_string_lossy().into_owned()) {
         Some(ext) => format!("{stem} ({n}).{ext}"),
         None => format!("{stem} ({n})"),
-    }
-}
-
-/// One path component derived from a wire transfer id.
-///
-/// Slashes, backslashes and colons in that id must not become directories or
-/// alternate data streams. The id itself stays the transfer's key.
-fn transfer_id_filename_token(transfer_id: &str) -> String {
-    let mut token = String::with_capacity(transfer_id.len());
-    for c in transfer_id.chars() {
-        if c == '/' || c == '\\' || c == ':' || c == '\0' || c.is_control() {
-            token.push('_');
-        } else {
-            token.push(c);
-        }
-    }
-    let token = token.trim_end_matches(['.', ' ']);
-    if token.is_empty() || token == "." || token == ".." {
-        "transfer".to_owned()
-    } else {
-        token.to_owned()
     }
 }
 
@@ -3391,6 +3363,16 @@ fn unix_now_f64() -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn partial_path(manager: &FileTransferManager, transfer_id: &str) -> PathBuf {
+        let transfer = manager.inbound.get(transfer_id).expect("inbound transfer");
+        let TransferSink::PartFile { path, .. } = &transfer.sink else {
+            panic!("streamed transfer must have a partial file");
+        };
+        path.clone()
+    }
+
     #[test]
     fn blocking_stops_only_that_identity_and_keeps_the_room_offer() -> Result<(), String> {
         let mut manager = super::FileTransferManager::new();
@@ -3423,8 +3405,6 @@ mod tests {
         assert_eq!(manager.active_outbound_streams(), vec![room_offer]);
         Ok(())
     }
-
-    use super::*;
 
     #[test]
     fn four_gib_offer_is_streamed_and_larger_offers_are_rejected() -> Result<(), String> {
@@ -4179,7 +4159,7 @@ mod tests {
         mgr.accept_transfer_locally(tid);
         // A hole after the first chunk: resume must ask for index 1, not 0.
         mgr.on_chunk_bytes_received(tid, 0, vec![7u8; CHUNK_SIZE]);
-        let part = download_dir().join("resume.bin.tid-resume.part");
+        let part = partial_path(&mgr, tid);
         assert!(part.exists(), "the partial is on disk");
 
         for attempt in 1..=MAX_AUTO_RESUME {
@@ -4495,7 +4475,7 @@ mod tests {
             "a hostile id is still a transfer"
         );
         let dir = download_dir().canonicalize().unwrap();
-        let expected = dir.join(format!("note.bin.{}.part", transfer_id_filename_token(tid)));
+        let expected = partial_path(&receiver, tid);
         let part = expected.canonicalize().expect("part file exists");
         assert!(part.starts_with(&dir), "{part:?} escaped {dir:?}");
         assert_eq!(part.parent().unwrap(), dir);
@@ -4813,11 +4793,12 @@ mod tests {
     fn discarding_an_inbound_transfer_removes_its_part_file() {
         let mut receiver = FileTransferManager::new();
         let size = INLINE_MAX + CHUNK_SIZE;
+        let tid = "tid-part";
         let evs = receiver.on_offer_received_with_room(
             "sender-peer",
             "room-1",
             "SN-A",
-            "tid-part",
+            tid,
             "big.bin",
             &"0".repeat(64),
             size,
@@ -4828,10 +4809,50 @@ mod tests {
             "",
         );
         assert_eq!(reject_reason(&evs), None);
-        let part = download_dir().join("big.bin.tid-part.part");
+        let part = partial_path(&receiver, tid);
         assert!(part.exists(), "streaming offer opens a .part file");
-        receiver.discard_inbound("tid-part");
+        receiver.discard_inbound(tid);
         assert!(!part.exists(), "declining must not leave a .part behind");
+    }
+
+    #[test]
+    fn two_receivers_of_the_same_offer_keep_separate_partials() {
+        let mut first = FileTransferManager::new();
+        let mut second = FileTransferManager::new();
+        let tid = "same-streamed-offer";
+        let size = INLINE_MAX + CHUNK_SIZE;
+        let chunk = vec![7; CHUNK_SIZE];
+        for (receiver, bytes) in [
+            (&mut first, chunk.clone()),
+            (&mut second, vec![8; CHUNK_SIZE]),
+        ] {
+            let events = receiver.on_offer_received_with_room(
+                "sender",
+                "room",
+                "host",
+                tid,
+                "shared.bin",
+                &"ab".repeat(32),
+                size,
+                size.div_ceil(CHUNK_SIZE),
+                "room_file",
+                false,
+                false,
+                "",
+            );
+            assert_eq!(reject_reason(&events), None);
+            receiver.accept_transfer_locally(tid);
+            receiver.on_chunk_bytes_received(tid, 0, bytes);
+        }
+
+        let first_path = partial_path(&first, tid);
+        let second_path = partial_path(&second, tid);
+        assert_ne!(first_path, second_path);
+        assert_eq!(std::fs::read(first_path).unwrap(), chunk);
+        first.discard_inbound(tid);
+        assert_eq!(std::fs::read(&second_path).unwrap(), vec![8; CHUNK_SIZE]);
+        second.discard_inbound(tid);
+        assert!(!second_path.exists());
     }
 
     /// Path traversal must not escape the download directory.
