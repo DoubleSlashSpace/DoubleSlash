@@ -155,14 +155,11 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
     parse(remote) > parse(local)
 }
 
-/// Kill all running DoubleSlash.exe processes (Windows).
+/// Stop running DoubleSlash clients and the WebEngine process each one shipped
+/// with, then wait until they have exited. The installer itself is left running.
 #[cfg(windows)]
 pub fn kill_running_instances() {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/IM", crate::brand::WINDOWS_EXE])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let _ = crate::processes::release_all_clients();
 }
 
 #[cfg(not(windows))]

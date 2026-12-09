@@ -5,6 +5,7 @@ mod extract;
 mod github;
 mod gui;
 mod manifest;
+mod processes;
 mod release_manifest;
 mod shortcuts;
 mod state;
@@ -545,7 +546,14 @@ fn run_update_and_relaunch(
 
         let ver_dir = state::version_dir(base_dir, &release.version);
         std::fs::create_dir_all(&ver_dir)?;
-        extract::extract_7z(&temp, &ver_dir)?;
+        extract::extract_replacing(
+            &temp,
+            &ver_dir,
+            |_, _| {},
+            |status| {
+                log!("{status}");
+            },
+        )?;
 
         // Remove old versions
         let old: Vec<_> = st.old_versions().into_iter().cloned().collect();
@@ -603,7 +611,14 @@ fn run_silent(
     log!("Installing v{version} to {}", ver_dir.display());
 
     std::fs::create_dir_all(&ver_dir)?;
-    let extracted = extract::extract_7z(archive, &ver_dir)?;
+    let extracted = extract::extract_replacing(
+        archive,
+        &ver_dir,
+        |_, _| {},
+        |status| {
+            log!("{status}");
+        },
+    )?;
     log!("Extracted {} files", extracted.len());
 
     let manifest_path = ver_dir.join("manifest.json");
@@ -698,16 +713,18 @@ fn run_repair_silent(base_dir: &std::path::Path) -> anyhow::Result<()> {
         .map(|s| s.as_str())
         .collect();
 
+    if processes::install_dir_busy(&ver_dir) {
+        log!("Closing DoubleSlash so the repair can replace files it has open\u{2026}");
+        processes::ensure_install_dir_writable(&ver_dir)?;
+    }
+
     let mut repaired = 0usize;
     for rel_path in &damaged_set {
         let src = staging_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let dest = ver_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
 
         if src.exists() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&src, &dest)?;
+            extract::replace_file(&src, &dest, &ver_dir)?;
             repaired += 1;
         } else {
             log!("  warning: {} not found in archive — skipping", rel_path);

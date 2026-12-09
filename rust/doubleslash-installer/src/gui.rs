@@ -837,7 +837,7 @@ impl InstallerApp {
                     }
                 }
                 Err(e) => {
-                    st.error_message = format!("{e:#}");
+                    st.error_message = extract::user_message(&e);
                     st.page = Page::Error;
                 }
             }
@@ -865,7 +865,7 @@ impl InstallerApp {
             match result {
                 Ok(()) => st.page = Page::Complete,
                 Err(e) => {
-                    st.error_message = format!("{e:#}");
+                    st.error_message = extract::user_message(&e);
                     st.page = Page::Error;
                 }
             }
@@ -896,7 +896,7 @@ impl InstallerApp {
                     st.page = Page::Complete;
                 }
                 Err(e) => {
-                    st.error_message = format!("{e:#}");
+                    st.error_message = extract::user_message(&e);
                     st.page = Page::Error;
                 }
             }
@@ -965,7 +965,7 @@ impl InstallerApp {
                 match result {
                     Ok(()) => st.page = Page::Complete,
                     Err(e) => {
-                        st.error_message = format!("{e:#}");
+                        st.error_message = extract::user_message(&e);
                         st.page = Page::Error;
                     }
                 }
@@ -1137,7 +1137,7 @@ fn run_splash_update_work(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context)
             }
         }
         Err(e) => {
-            st.error_message = format!("{e:#}");
+            st.error_message = extract::user_message(&e);
             st.page = Page::Error;
         }
     }
@@ -1278,15 +1278,24 @@ fn run_download_and_install(
     let ver_dir = state::version_dir(&base_dir, &release.version);
     std::fs::create_dir_all(&ver_dir)?;
 
-    let extracted: HashMap<String, String> =
-        extract::extract_7z_with_progress(&dest, &ver_dir, |count, total| {
+    let extracted: HashMap<String, String> = extract::extract_replacing(
+        &dest,
+        &ver_dir,
+        |count, total| {
             if let Ok(mut st) = app_state.lock() {
                 st.files_extracted = count;
                 st.files_total = total;
                 st.progress_text = "Hashing files\u{2026}".into();
             }
             ctx.request_repaint();
-        })?;
+        },
+        |status| {
+            if let Ok(mut st) = app_state.lock() {
+                st.progress_text = status.to_owned();
+            }
+            ctx.request_repaint();
+        },
+    )?;
 
     // 6. Write manifest
     {
@@ -1475,16 +1484,22 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
         .map(|s| s.as_str())
         .collect();
 
+    if crate::processes::install_dir_busy(&ver_dir) {
+        let mut st = app_state.lock().unwrap();
+        st.progress_text =
+            "Closing DoubleSlash so the repair can replace files it has open\u{2026}".into();
+        drop(st);
+        ctx.request_repaint();
+        crate::processes::ensure_install_dir_writable(&ver_dir)?;
+    }
+
     let mut repaired = 0usize;
     for rel_path in &damaged_set {
         let src = staging_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
         let dest = ver_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
 
         if src.exists() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&src, &dest)?;
+            extract::replace_file(&src, &dest, &ver_dir)?;
             repaired += 1;
 
             if let Ok(mut st) = app_state.lock() {
@@ -1545,15 +1560,24 @@ fn run_local_install(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> a
     let ver_dir = state::version_dir(&base_dir, &version);
     std::fs::create_dir_all(&ver_dir)?;
 
-    let extracted: HashMap<String, String> =
-        extract::extract_7z_with_progress(&archive, &ver_dir, |count, total| {
+    let extracted: HashMap<String, String> = extract::extract_replacing(
+        &archive,
+        &ver_dir,
+        |count, total| {
             if let Ok(mut st) = app_state.lock() {
                 st.files_extracted = count;
                 st.files_total = total;
                 st.progress_text = "Hashing files\u{2026}".into();
             }
             ctx.request_repaint();
-        })?;
+        },
+        |status| {
+            if let Ok(mut st) = app_state.lock() {
+                st.progress_text = status.to_owned();
+            }
+            ctx.request_repaint();
+        },
+    )?;
 
     // Write manifest
     {

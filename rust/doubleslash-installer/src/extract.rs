@@ -237,6 +237,216 @@ where
     Ok(files)
 }
 
+/// Install `archive` into `dest_dir`, replacing a copy that is already there.
+///
+/// The archive is unpacked into a sibling folder first. On Windows a running
+/// client maps `resources/icudtl.dat` until both `DoubleSlash.exe` and
+/// `QtWebEngineProcess.exe` from that folder have exited, and the kernel
+/// refuses to overwrite a mapped file. The live folder is renamed aside only
+/// after those processes have exited, so a failure leaves the existing install
+/// in place.
+pub fn extract_replacing<F, S>(
+    archive: &Path,
+    dest_dir: &Path,
+    progress_fn: F,
+    mut status_fn: S,
+) -> Result<HashMap<String, String>>
+where
+    F: Fn(usize, usize),
+    S: FnMut(&str),
+{
+    let staging = sibling_path(dest_dir, "incoming");
+    clear_path(&staging)?;
+    status_fn("Extracting files\u{2026}");
+    let extracted = match extract_7z_with_progress(archive, &staging, progress_fn) {
+        Ok(files) => files,
+        Err(err) => {
+            let _ = clear_path(&staging);
+            if chain_is_sharing(&err) {
+                return Err(anyhow::anyhow!(user_message(&err)));
+            }
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = commit_staging(&staging, dest_dir, &mut status_fn) {
+        let _ = clear_path(&staging);
+        return Err(err);
+    }
+    Ok(extracted)
+}
+
+/// Text for the installer's error page. A file-in-use failure is explained
+/// without the decoder's `Io(Os { code: 1224, ... })` dump.
+pub fn user_message(err: &anyhow::Error) -> String {
+    if let Some(path) = open_file_from_chain(err) {
+        if path.is_empty() {
+            return "DoubleSlash is still running, so this update cannot replace files it has open.\n\n\
+                    Close DoubleSlash and run the update again."
+                .to_owned();
+        }
+        return crate::processes::file_in_use_message(&path);
+    }
+    format!("{err:#}")
+}
+
+fn open_file_from_chain(err: &anyhow::Error) -> Option<String> {
+    let mut found = None;
+    for cause in err.chain() {
+        if let Some(sevenz_rust2::Error::Io(io, path)) = cause.downcast_ref::<sevenz_rust2::Error>()
+        {
+            if io_error_is_sharing(io) {
+                found = Some(path.to_string());
+                break;
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io_error_is_sharing(io) && found.is_none() {
+                found = Some(String::new());
+            }
+        }
+    }
+    found
+}
+
+fn chain_is_sharing(err: &anyhow::Error) -> bool {
+    open_file_from_chain(err).is_some()
+}
+
+/// Sharing violation, lock violation, or a user-mapped section (1224).
+pub(crate) fn io_error_is_sharing(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32 | 33 | 1224))
+}
+
+/// Access denied is how Windows reports a directory rename while a file inside
+/// it is still mapped. It is also a real permission failure, so callers retry
+/// and then look at whether a client is still running.
+fn replace_is_blocked(err: &std::io::Error) -> bool {
+    io_error_is_sharing(err) || err.raw_os_error() == Some(5)
+}
+
+/// Copy one repaired file. A mapped destination becomes the same plain message
+/// as an in-place extract, instead of a raw OS error.
+pub(crate) fn replace_file(src: &Path, dest: &Path, install_dir: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::copy(src, dest) {
+        Ok(_) => Ok(()),
+        Err(err) if io_error_is_sharing(&err) => {
+            bail!("{}", crate::processes::install_in_use_message(install_dir))
+        }
+        Err(err) => Err(err).with_context(|| format!("Failed to replace {}", dest.display())),
+    }
+}
+
+fn sibling_path(dir: &Path, suffix: &str) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "install".to_owned());
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{name}.{suffix}"))
+}
+
+fn clear_path(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        fs::remove_dir_all(path).with_context(|| format!("Failed to remove {}", path.display()))?;
+    } else if path.exists() {
+        fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn commit_staging(staging: &Path, dest: &Path, status: &mut impl FnMut(&str)) -> Result<()> {
+    if !dest.exists() {
+        return fs::rename(staging, dest)
+            .with_context(|| format!("Failed to move the update into {}", dest.display()));
+    }
+
+    let previous = unused_previous(dest);
+    move_aside(dest, &previous, status)?;
+    if let Err(err) = fs::rename(staging, dest) {
+        let restored = fs::rename(&previous, dest);
+        let _ = clear_path(staging);
+        if let Err(restore_err) = restored {
+            bail!(
+                "The update could not move into {} ({err}). The previous install is at {} and could not be restored ({restore_err}).",
+                dest.display(),
+                previous.display()
+            );
+        }
+        return Err(err).context(format!("Failed to move the update into {}", dest.display()));
+    }
+    // The new install is already in place. A leftover previous folder is
+    // removed on the next update when this one is still locked.
+    let _ = clear_path(&previous);
+    Ok(())
+}
+
+fn unused_previous(dest: &Path) -> PathBuf {
+    let candidates = [
+        sibling_path(dest, "previous"),
+        sibling_path(dest, &format!("previous-{}", std::process::id())),
+    ];
+    for candidate in candidates {
+        if !candidate.exists() {
+            return candidate;
+        }
+        if clear_path(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    sibling_path(dest, &format!("previous-{}-{millis}", std::process::id()))
+}
+
+fn move_aside(dest: &Path, previous: &Path, status: &mut impl FnMut(&str)) -> Result<()> {
+    let mut closed = false;
+    let mut last_error = None;
+    for attempt in 0..6 {
+        match fs::rename(dest, previous) {
+            Ok(()) => return Ok(()),
+            Err(err) if replace_is_blocked(&err) => {
+                // `ensure` waits until the processes exit. Call it when one is
+                // still there, then give the kernel a moment to drop the mapping.
+                if !closed || crate::processes::install_dir_busy(dest) {
+                    status(if closed {
+                        "Waiting for DoubleSlash to finish closing\u{2026}"
+                    } else {
+                        "Closing DoubleSlash so the update can replace files it has open\u{2026}"
+                    });
+                    crate::processes::ensure_install_dir_writable(dest)?;
+                    closed = true;
+                } else {
+                    status("Waiting for DoubleSlash to finish closing\u{2026}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200 + attempt * 150));
+                last_error = Some(err);
+            }
+            Err(err) => {
+                return Err(err).context(format!(
+                    "Failed to move the current install aside ({})",
+                    dest.display()
+                ));
+            }
+        }
+    }
+
+    if crate::processes::install_dir_busy(dest)
+        || last_error.as_ref().is_some_and(io_error_is_sharing)
+    {
+        bail!("{}", crate::processes::install_in_use_message(dest));
+    }
+    match last_error {
+        Some(err) => Err(err).context(format!("The update could not replace {}", dest.display())),
+        None => bail!("{}", crate::processes::install_in_use_message(dest)),
+    }
+}
+
 /// Count files that will be hashed (excludes manifest.json).
 fn count_extractable_files(dir: &Path) -> Result<usize> {
     let mut count = 0usize;
@@ -740,5 +950,98 @@ mod tests {
             text.contains("escape"),
             "expected a traversal refusal, got: {err:#}"
         );
+    }
+
+    #[test]
+    fn a_mapped_file_error_is_explained_without_the_os_dump() {
+        let io = std::io::Error::from_raw_os_error(1224);
+        let decoded = sevenz_rust2::Error::Io(
+            io,
+            r"C:\Users\AWOL\AppData\Local\DoubleSlash\doubleslash_nightly\resources\icudtl.dat"
+                .into(),
+        );
+        let err = anyhow::Error::from(decoded)
+            .context("Failed to extract archive: DoubleSlash-nightly-win64.7z")
+            .context("Failed to extract: DoubleSlash-nightly-win64.7z");
+
+        let message = user_message(&err);
+        assert!(message.contains("Close DoubleSlash"));
+        assert!(message.contains("icudtl.dat"));
+        assert!(
+            !message.contains("Uncategorized"),
+            "the raw decoder error leaked into the UI: {message}"
+        );
+        assert!(!message.contains("code: 1224"), "{message}");
+    }
+
+    #[test]
+    fn an_ordinary_extract_error_keeps_its_detail() {
+        let err = anyhow::anyhow!("Extraction incomplete: missing bundle folders: qml");
+        let message = user_message(&err);
+        assert!(message.contains("missing bundle folders"));
+    }
+
+    #[test]
+    fn replacing_an_install_swaps_the_new_bundle_and_drops_stale_files() {
+        let work = TempDir::new().unwrap();
+        let old_archive = work.path().join("old.7z");
+        let new_archive = work.path().join("new.7z");
+        pack_bundle(&work.path().join("old-src"), b"old-client", &old_archive);
+        pack_bundle(&work.path().join("new-src"), b"new-client", &new_archive);
+
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_nightly");
+        extract_replacing(&old_archive, &dest, |_, _| {}, |_| {}).expect("first install");
+        fs::write(dest.join("stale-marker.txt"), b"leftover").unwrap();
+
+        extract_replacing(&new_archive, &dest, |_, _| {}, |_| {}).expect("replace install");
+
+        assert_eq!(read_client_exe(&dest), b"new-client");
+        assert!(
+            !dest.join("stale-marker.txt").exists(),
+            "a replaced install must not keep files from the previous tree"
+        );
+        assert!(!root.path().join("doubleslash_nightly.incoming").exists());
+        assert!(!root.path().join("doubleslash_nightly.previous").exists());
+    }
+
+    fn pack_bundle(dir: &Path, exe_bytes: &[u8], archive: &Path) {
+        use sevenz_rust2::ArchiveWriter;
+        use std::fs::File;
+        use std::io::BufWriter;
+
+        let bundle = dir.join("DoubleSlash");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("DoubleSlash.exe"), exe_bytes).unwrap();
+        for folder in [
+            "platforms",
+            "qml",
+            "imageformats",
+            "generic",
+            "iconengines",
+            "networkinformation",
+            "qmltooling",
+            "styles",
+            "tls",
+        ] {
+            let folder_path = bundle.join(folder);
+            fs::create_dir_all(&folder_path).unwrap();
+            fs::write(folder_path.join("placeholder.txt"), b"x").unwrap();
+        }
+
+        let file = File::create(archive).unwrap();
+        let mut writer = ArchiveWriter::new(BufWriter::new(file)).unwrap();
+        writer
+            .push_source_path_non_solid(&bundle, |_| true)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    fn read_client_exe(dest: &Path) -> Vec<u8> {
+        let nested = dest.join("DoubleSlash").join("DoubleSlash.exe");
+        if nested.is_file() {
+            return fs::read(nested).unwrap();
+        }
+        fs::read(dest.join("DoubleSlash.exe")).unwrap()
     }
 }

@@ -255,6 +255,8 @@ Installer verification is channel-dependent:
 - For stable releases, a supplied `releases_manifest.json` must have a valid project Ed25519 signature and contain the downloaded archive hash for that version. The current installer permits a stable release without a manifest; manifest verification is not unconditional.
 - Nightly installation requires a manifest and checks its platform archive hash, but accepts that manifest without an Ed25519 signature.
 
+On Windows the installer unpacks an update beside the current install, closes DoubleSlash and the WebEngine process that still has files such as `resources/icudtl.dat` mapped, and then swaps the new files into place. If those processes do not exit, the current install is left unchanged and the installer asks you to close DoubleSlash and try again.
+
 The implementation is in [installer main.rs](rust/doubleslash-installer/src/main.rs), [gui.rs](rust/doubleslash-installer/src/gui.rs), and [release_manifest.rs](rust/doubleslash-installer/src/release_manifest.rs).
 
 ## Settings Reference
