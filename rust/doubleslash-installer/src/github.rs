@@ -305,18 +305,85 @@ pub fn nightly_update_available(remote_sha: &str, st: &InstallState) -> bool {
     remote_sha != st.archive_sha256
 }
 
+/// Tag names to try for an installed version, preferred form first.
+///
+/// `1.0.467.0` becomes `v1.0.467.0` and then the bare version. A leading `v`
+/// on the input is stripped so the candidates are not `vv1.0.467.0`.
+pub fn release_tags_for_version(version: &str) -> Vec<String> {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    let mut tags = vec![format!("v{version}")];
+    if tags[0] != version {
+        tags.push(version.to_string());
+    }
+    tags
+}
+
+fn version_is_fetchable(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    (2..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Fetch the GitHub release for `version`. This does not fall back to the
+/// latest release: repair must not download a different build.
+pub fn fetch_release_for_version(repo: &str, version: &str) -> anyhow::Result<ReleaseInfo> {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    if !version_is_fetchable(version) {
+        bail!(
+            "Repair downloads the release for the installed version. \
+             {version:?} is not a stable version, so repair will not download a different release."
+        );
+    }
+
+    let mut errors = Vec::new();
+    for tag in release_tags_for_version(version) {
+        match fetch_tagged_release(repo, &tag) {
+            Ok(info) => {
+                let got = info.version.trim_start_matches(['v', 'V']);
+                if got != version {
+                    bail!(
+                        "GitHub tag {tag} is version {got}, not the installed version {version}. \
+                         Repair will not use it."
+                    );
+                }
+                return Ok(info);
+            }
+            Err(err) => errors.push(format!("{tag}: {err:#}")),
+        }
+    }
+    bail!(
+        "No GitHub release matches installed version {version}. \
+         Repair will not download a different release.\n{}",
+        errors.join("\n")
+    )
+}
+
+fn fetch_tagged_release(repo: &str, tag: &str) -> anyhow::Result<ReleaseInfo> {
+    let url = format!("{GITHUB_API}/repos/{repo}/releases/tags/{tag}");
+    let release = fetch_github_release(&url)
+        .with_context(|| format!("Failed to query GitHub release {tag}"))?;
+    release_info_from_github(release)
+}
+
 /// Fetch the latest release from a GitHub repo (e.g. "DoubleSlashSpace/DoubleSlash").
 pub fn fetch_latest_release(repo: &str) -> anyhow::Result<ReleaseInfo> {
     let url = format!("{GITHUB_API}/repos/{repo}/releases/latest");
+    let release = fetch_github_release(&url)?;
+    release_info_from_github(release)
+}
 
-    let resp = ureq::get(&url)
+fn fetch_github_release(url: &str) -> anyhow::Result<GhRelease> {
+    let resp = ureq::get(url)
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", USER_AGENT)
         .call()
         .context("Failed to query GitHub releases")?;
+    resp.into_json().context("Failed to parse release JSON")
+}
 
-    let release: GhRelease = resp.into_json().context("Failed to parse release JSON")?;
-
+fn release_info_from_github(release: GhRelease) -> anyhow::Result<ReleaseInfo> {
     let tag = release.tag_name;
     let version = tag.trim_start_matches(['v', 'V']).to_string();
 
@@ -379,6 +446,48 @@ pub fn fetch_sha256(url: &str) -> anyhow::Result<String> {
     }
 
     Ok(hash)
+}
+
+/// A per-run path for a release archive. Two installers downloading the same
+/// asset must not share one file: the second `File::create` would truncate the
+/// archive the first is verifying or extracting, and that happens before the
+/// install lock is taken.
+pub fn unique_download_path(archive_name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = Path::new(archive_name)
+        .file_name()
+        .map(|name| name.to_os_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "archive.7z".into());
+    let mut stored =
+        std::ffi::OsString::from(format!("doubleslash-download-{}-{n}-", std::process::id()));
+    stored.push(file_name);
+    std::env::temp_dir().join(stored)
+}
+
+/// Deletes its file when dropped, including when download or verification fails.
+pub struct OwnedDownload {
+    path: PathBuf,
+}
+
+impl OwnedDownload {
+    pub fn new(archive_name: &str) -> Self {
+        Self {
+            path: unique_download_path(archive_name),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for OwnedDownload {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Download a file to `dest`, calling `progress(bytes_downloaded, total_bytes)`
@@ -515,5 +624,57 @@ mod tests {
     fn nightly_update_available_when_local_hash_missing() {
         let st = InstallState::empty();
         assert!(nightly_update_available("abc", &st));
+    }
+
+    #[test]
+    fn unique_download_paths_do_not_share_one_archive_file() {
+        let first = unique_download_path("DoubleSlash-nightly-win64.7z");
+        let second = unique_download_path(r"subdir\DoubleSlash-nightly-win64.7z");
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(second.parent(), Some(std::env::temp_dir().as_path()));
+        let first_name = first.file_name().unwrap().to_string_lossy();
+        let second_name = second.file_name().unwrap().to_string_lossy();
+        assert!(
+            first_name.ends_with("DoubleSlash-nightly-win64.7z"),
+            "{first_name}"
+        );
+        assert!(
+            second_name.ends_with("DoubleSlash-nightly-win64.7z"),
+            "{second_name}"
+        );
+        assert!(!first_name.contains("subdir"), "{first_name}");
+        let same_name = unique_download_path("DoubleSlash-nightly-win64.7z");
+        assert_ne!(first, same_name);
+    }
+
+    #[test]
+    fn owned_download_removes_its_archive_when_dropped() {
+        let download = OwnedDownload::new("DoubleSlash-nightly-win64.7z");
+        let path = download.path().to_path_buf();
+        std::fs::write(&path, b"archive").unwrap();
+        assert!(path.is_file());
+        drop(download);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn release_tags_for_version_prefers_a_v_prefix() {
+        assert_eq!(
+            release_tags_for_version("1.0.467.0"),
+            vec!["v1.0.467.0".to_string(), "1.0.467.0".to_string()]
+        );
+        assert_eq!(
+            release_tags_for_version("v1.2.3"),
+            vec!["v1.2.3".to_string(), "1.2.3".to_string()]
+        );
+    }
+
+    #[test]
+    fn fetch_release_for_version_rejects_a_non_version_without_a_request() {
+        let err = fetch_release_for_version("DoubleSlashSpace/DoubleSlash", "nightly")
+            .expect_err("nightly is not a stable version");
+        let text = format!("{err:#}");
+        assert!(text.contains("will not download"), "{text}");
     }
 }

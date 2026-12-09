@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,12 +124,109 @@ pub fn read_state(base_dir: &Path) -> Result<InstallState> {
     Ok(state)
 }
 
-/// Write install state to disk atomically (write-then-rename).
+/// Write install state to disk.
+///
+/// The JSON is flushed to a temporary file in the same directory and then
+/// renamed over `current_version.json`. An interruption during the write
+/// leaves the previous file in place.
 pub fn write_state(base_dir: &Path, state: &InstallState) -> Result<()> {
     std::fs::create_dir_all(base_dir)?;
     let path = state_path(base_dir);
     let json = serde_json::to_string_pretty(state)?;
-    std::fs::write(&path, json).with_context(|| format!("Failed to write {}", path.display()))?;
+    atomic_write(&path, json.as_bytes())
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(())
+}
+
+/// Write `bytes` to `path` by flushing a sibling temporary file and renaming it
+/// into place. Readers of `path` see the previous contents or the new contents.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = temporary_path_for(path);
+    let write_result = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)
+            .with_context(|| format!("Failed to create {}", tmp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("Failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to flush {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn temporary_path_for(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "state".into());
+    name.push(".tmp");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    if let Err(err) = std::fs::rename(from, to) {
+        #[cfg(windows)]
+        {
+            if to.exists() {
+                return move_file_replace(from, to);
+            }
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to move {} into place as {}",
+                from.display(),
+                to.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// `std::fs::rename` cannot replace an existing file on Windows.
+#[cfg(windows)]
+fn move_file_replace(from: &Path, to: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let from_w = wide(from);
+    let to_w = wide(to);
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!("Failed to replace {} with {}", to.display(), from.display())
+        });
+    }
     Ok(())
 }
 
@@ -405,6 +503,25 @@ mod tests {
         let path = state_path(dir.path());
         fs::write(&path, b"not valid json").unwrap();
         assert!(read_state(dir.path()).is_err());
+    }
+
+    #[test]
+    fn write_state_replaces_a_corrupt_file_and_leaves_no_temp() {
+        let dir = tmp_dir();
+        let path = state_path(dir.path());
+        fs::write(&path, b"{not json").unwrap();
+
+        let mut s = InstallState::empty();
+        s.add_version("2.0.0", dir.path());
+        write_state(dir.path(), &s).expect("replace corrupt state");
+
+        let loaded = read_state(dir.path()).expect("replacement should parse");
+        assert_eq!(loaded.current_version, "2.0.0");
+        assert!(
+            !temporary_path_for(&path).exists(),
+            "atomic write left {}",
+            temporary_path_for(&path).display()
+        );
     }
 
     // ── is_newer ────────────────────────────────────────────────────────────

@@ -239,12 +239,16 @@ where
 
 /// Install `archive` into `dest_dir`, replacing a copy that is already there.
 ///
-/// The archive is unpacked into a sibling folder first. On Windows a running
-/// client maps `resources/icudtl.dat` until both `DoubleSlash.exe` and
-/// `QtWebEngineProcess.exe` from that folder have exited, and the kernel
-/// refuses to overwrite a mapped file. The live folder is renamed aside only
-/// after those processes have exited, so a failure leaves the existing install
-/// in place.
+/// The archive is unpacked into a per-run sibling folder. A lock on the
+/// destination covers extraction, publication, and the repair manifest, so a
+/// second installer cannot clear the files this run is about to publish. On
+/// Windows a running client maps `resources/icudtl.dat` until both
+/// `DoubleSlash.exe` and `QtWebEngineProcess.exe` from that folder have
+/// exited, and the kernel refuses to overwrite a mapped file. The live folder
+/// is renamed aside only after those processes have exited. The previous
+/// directory is recorded first and kept until `manifest.json` is on disk. A
+/// crash between the renames, or after the new files are in place but before
+/// that manifest is written, is put back on the next run.
 pub fn extract_replacing<F, S>(
     archive: &Path,
     dest_dir: &Path,
@@ -255,7 +259,15 @@ where
     F: Fn(usize, usize),
     S: FnMut(&str),
 {
-    let staging = sibling_path(dest_dir, "incoming");
+    let _lock = InstallLock::acquire(dest_dir)?;
+    // A crashed swap leaves the live directory missing and the previous tree
+    // beside it. Put that tree back before this run publishes anything.
+    recover_interrupted_swap(dest_dir)?;
+    // Older installers shared one `.incoming` directory and deleted it at the
+    // start of every run. Drop a leftover copy only while this lock is held.
+    let _ = clear_path(&sibling_path(dest_dir, "incoming"));
+
+    let staging = unique_sibling(dest_dir, "incoming");
     clear_path(&staging)?;
     status_fn("Extracting files\u{2026}");
     let extracted = match extract_7z_with_progress(archive, &staging, progress_fn) {
@@ -269,7 +281,16 @@ where
         }
     };
 
-    if let Err(err) = commit_staging(&staging, dest_dir, &mut status_fn) {
+    let previous = match commit_staging(&staging, dest_dir, &mut status_fn) {
+        Ok(previous) => previous,
+        Err(err) => {
+            let _ = clear_path(&staging);
+            return Err(err);
+        }
+    };
+    // The new tree can already be launched here. Keep the previous directory
+    // until the manifest Repair reads is actually in that tree.
+    if let Err(err) = seal_replaced_install(dest_dir, &extracted, previous.as_deref()) {
         let _ = clear_path(&staging);
         return Err(err);
     }
@@ -358,14 +379,297 @@ fn clear_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn commit_staging(staging: &Path, dest: &Path, status: &mut impl FnMut(&str)) -> Result<()> {
-    if !dest.exists() {
-        return fs::rename(staging, dest)
-            .with_context(|| format!("Failed to move the update into {}", dest.display()));
+fn unique_sibling(dir: &Path, label: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    sibling_path(dir, &format!("{label}-{}-{n}", std::process::id()))
+}
+
+/// Exclusive lock for one install directory, held across extraction and publication.
+///
+/// The lock is a directory next to the destination. `create_dir` is the atomic
+/// claim. A lock whose owner process is gone is taken over; a live owner makes
+/// the new run stop instead of deleting the staging files the owner is using.
+struct InstallLock {
+    path: PathBuf,
+    /// False when this guard is a re-entry by the process that already holds it.
+    release: bool,
+}
+
+impl InstallLock {
+    fn acquire(dest: &Path) -> Result<Self> {
+        match Self::try_acquire(dest)? {
+            Some(lock) => Ok(lock),
+            None => bail!(
+                "Another installer is already updating {}. Wait for it to finish and try again.",
+                dest.display()
+            ),
+        }
     }
 
-    let previous = unused_previous(dest);
-    move_aside(dest, &previous, status)?;
+    /// `Ok(None)` when another live installer holds the lock.
+    fn try_acquire(dest: &Path) -> Result<Option<Self>> {
+        let path = sibling_path(dest, "lock");
+        for _ in 0..3 {
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    let recorded = fs::write(path.join("pid"), std::process::id().to_string());
+                    if let Err(err) = recorded {
+                        let _ = fs::remove_dir_all(&path);
+                        return Err(err).with_context(|| {
+                            format!("Failed to record the install lock in {}", path.display())
+                        });
+                    }
+                    return Ok(Some(Self {
+                        path,
+                        release: true,
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Some(owner) = read_lock_owner(&path) {
+                        if owner == std::process::id() {
+                            return Ok(Some(Self {
+                                path,
+                                release: false,
+                            }));
+                        }
+                        if process_alive(owner) {
+                            return Ok(None);
+                        }
+                    } else if lock_is_fresh(&path) {
+                        return Ok(None);
+                    }
+                    let _ = fs::remove_dir_all(&path);
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to lock {} for update", dest.display()));
+                }
+            }
+        }
+        bail!("Could not lock {} for update", dest.display())
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        if self.release {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn read_lock_owner(lock_dir: &Path) -> Option<u32> {
+    let text = fs::read_to_string(lock_dir.join("pid")).ok()?;
+    text.trim().parse().ok()
+}
+
+fn lock_is_fresh(path: &Path) -> bool {
+    let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
+        return true;
+    };
+    modified
+        .elapsed()
+        .map(|age| age < std::time::Duration::from_secs(5))
+        .unwrap_or(true)
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                // Access denied means the process exists and is not ours to open.
+                return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            }
+            CloseHandle(handle);
+            true
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(true)
+    }
+}
+
+fn recover_marker_path(dest: &Path) -> PathBuf {
+    sibling_path(dest, "recover")
+}
+
+fn write_recover_marker(dest: &Path, previous: &Path) -> Result<()> {
+    let text = previous.to_str().with_context(|| {
+        format!(
+            "Cannot record the previous install path {}: it is not valid Unicode",
+            previous.display()
+        )
+    })?;
+    crate::state::atomic_write(&recover_marker_path(dest), text.as_bytes())
+}
+
+fn clear_recover_marker(dest: &Path) -> Result<()> {
+    clear_path(&recover_marker_path(dest))
+}
+
+fn read_recover_previous(dest: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(recover_marker_path(dest)).ok()?;
+    let path = PathBuf::from(text.trim());
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+/// True when the install directory contains a DoubleSlash executable that can be opened.
+pub fn install_is_readable(dest: &Path) -> bool {
+    crate::state::find_exe(dest).is_some_and(|exe| fs::File::open(exe).is_ok())
+}
+
+/// Put the current installation back if a swap exited before the new tree was
+/// sealed with a repair manifest.
+///
+/// Returns `true` when a previous directory was restored. A readable install
+/// whose manifest is ready is kept, and the recorded previous directory is
+/// removed. A readable install that has no manifest yet is put back from that
+/// recorded directory: the new `DoubleSlash.exe` can open before the manifest
+/// is written. A missing marker does not replace a readable install, so an
+/// older tree that never had a manifest is left alone. A lock held by another
+/// live installer leaves the tree alone.
+pub fn recover_interrupted_swap(dest: &Path) -> Result<bool> {
+    let _lock = match InstallLock::try_acquire(dest)? {
+        Some(lock) => lock,
+        None => return Ok(false),
+    };
+    if install_is_readable(dest) {
+        if let Some(previous) = read_recover_previous(dest) {
+            if !install_manifest_ready(dest) && install_is_readable(&previous) {
+                move_previous_into_place(dest, &previous)?;
+                let _ = clear_recover_marker(dest);
+                return Ok(install_is_readable(dest));
+            }
+            if install_manifest_ready(dest) {
+                let _ = clear_path(&previous);
+                let _ = clear_recover_marker(dest);
+            }
+        }
+        return Ok(false);
+    }
+
+    let previous = read_recover_previous(dest).unwrap_or_else(|| sibling_path(dest, "previous"));
+    if !install_is_readable(&previous) {
+        return Ok(false);
+    }
+    move_previous_into_place(dest, &previous)?;
+    let _ = clear_recover_marker(dest);
+    Ok(install_is_readable(dest))
+}
+
+/// True when `dest/manifest.json` is a readable manifest with at least one file.
+///
+/// An empty map is not enough for Repair, and a half-written file is not a
+/// manifest. The previous directory stays until this is true.
+fn install_manifest_ready(dest: &Path) -> bool {
+    match crate::manifest::read_manifest(&dest.join("manifest.json")) {
+        Ok(Some(manifest)) => !manifest.files.is_empty(),
+        _ => false,
+    }
+}
+
+/// Move `previous` onto `dest`. A dest that is already there is moved aside
+/// first and put back if the restore rename fails.
+fn move_previous_into_place(dest: &Path, previous: &Path) -> Result<()> {
+    if dest.exists() {
+        let aside = unique_sibling(dest, "aside");
+        fs::rename(dest, &aside).with_context(|| {
+            format!(
+                "Failed to move {} aside so the previous install can be restored",
+                dest.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(previous, dest) {
+            if let Err(restore_err) = fs::rename(&aside, dest) {
+                bail!(
+                    "Could not restore {} from {} ({err}), and the current directory is at {} and could not be put back ({restore_err}).",
+                    dest.display(),
+                    previous.display(),
+                    aside.display()
+                );
+            }
+            return Err(err).context(format!(
+                "Failed to restore the previous install from {}",
+                previous.display()
+            ));
+        }
+        let _ = clear_path(&aside);
+    } else {
+        fs::rename(previous, dest).with_context(|| {
+            format!(
+                "Failed to restore the previous install from {}",
+                previous.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Restore the current version directory when a previous swap did not finish.
+/// A missing or unreadable state file is left for the caller that needs it.
+pub fn restore_current_install(base_dir: &Path) -> Result<()> {
+    let st = match crate::state::read_state(base_dir) {
+        Ok(st) => st,
+        Err(_) => return Ok(()),
+    };
+    let mut dirs = Vec::new();
+    if let Some(path) = st.current_path() {
+        dirs.push(path.to_path_buf());
+    }
+    if !st.current_version.is_empty() {
+        let version_dir = crate::state::version_dir(base_dir, &st.current_version);
+        if !dirs.iter().any(|dir| dir == &version_dir) {
+            dirs.push(version_dir);
+        }
+    }
+    for dir in dirs {
+        recover_interrupted_swap(&dir)?;
+    }
+    Ok(())
+}
+
+/// Publish `staging` as `dest`.
+///
+/// `Ok(None)` is a first install. `Ok(Some(previous))` is a replacement whose
+/// previous directory and recover marker are still in place. The caller writes
+/// `manifest.json` and only then removes that directory.
+fn commit_staging(
+    staging: &Path,
+    dest: &Path,
+    status: &mut impl FnMut(&str),
+) -> Result<Option<PathBuf>> {
+    if !dest.exists() {
+        fs::rename(staging, dest)
+            .with_context(|| format!("Failed to move the update into {}", dest.display()))?;
+        return Ok(None);
+    }
+
+    let previous = begin_directory_swap(dest, status)?;
     if let Err(err) = fs::rename(staging, dest) {
         let restored = fs::rename(&previous, dest);
         let _ = clear_path(staging);
@@ -376,12 +680,69 @@ fn commit_staging(staging: &Path, dest: &Path, status: &mut impl FnMut(&str)) ->
                 previous.display()
             );
         }
+        if install_is_readable(dest) {
+            let _ = clear_recover_marker(dest);
+        }
         return Err(err).context(format!("Failed to move the update into {}", dest.display()));
     }
-    // The new install is already in place. A leftover previous folder is
-    // removed on the next update when this one is still locked.
-    let _ = clear_path(&previous);
-    Ok(())
+    Ok(Some(previous))
+}
+
+/// Write the repair manifest, then drop the previous directory.
+///
+/// The manifest is read back before the previous directory is removed. A write
+/// that does not leave a usable manifest puts `previous` back and keeps the
+/// recover marker until that restore succeeds.
+fn seal_replaced_install(
+    dest: &Path,
+    files: &HashMap<String, String>,
+    previous: Option<&Path>,
+) -> Result<()> {
+    let manifest_path = dest.join("manifest.json");
+    let write_result = crate::manifest::write_manifest(dest, files, &manifest_path);
+    if write_result.is_ok() && install_manifest_ready(dest) {
+        let _ = clear_recover_marker(dest);
+        if let Some(previous) = previous {
+            let _ = clear_path(previous);
+        }
+        return Ok(());
+    }
+    if let Some(previous) = previous {
+        if install_is_readable(previous) {
+            if let Err(restore_err) = move_previous_into_place(dest, previous) {
+                let failed = match write_result {
+                    Err(err) => err,
+                    Ok(()) => anyhow::anyhow!(
+                        "The repair manifest was not written to {}",
+                        manifest_path.display()
+                    ),
+                };
+                return Err(restore_err).context(failed).context(
+                    "The repair manifest was not written, and the previous install could not be restored",
+                );
+            }
+            let _ = clear_recover_marker(dest);
+        }
+    }
+    match write_result {
+        Err(err) => Err(err),
+        Ok(()) => bail!(
+            "The repair manifest was not written to {}",
+            manifest_path.display()
+        ),
+    }
+}
+
+/// Record `previous`, then move the live directory there.
+///
+/// The marker is written before the live directory moves. It stays until the
+/// new tree's repair manifest is on disk. If the process exits before that,
+/// [`recover_interrupted_swap`] still knows where the previous installation is.
+fn begin_directory_swap(dest: &Path, status: &mut impl FnMut(&str)) -> Result<PathBuf> {
+    let previous = unused_previous(dest);
+    write_recover_marker(dest, &previous)?;
+    move_aside(dest, &previous, status)?;
+    Ok(previous)
 }
 
 fn unused_previous(dest: &Path) -> PathBuf {
@@ -559,6 +920,158 @@ where
     }
 
     Ok(report)
+}
+
+/// Replace `damaged` files from `archive` only when each one hashes to the
+/// installed manifest. A missing or different archive entry copies nothing and
+/// returns an error. Success requires the manifest to verify and the install
+/// to be launchable.
+pub fn repair_from_archive<F>(
+    archive: &Path,
+    install_dir: &Path,
+    manifest: &HashMap<String, String>,
+    damaged: &[String],
+    progress: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, usize),
+{
+    let _lock = InstallLock::acquire(install_dir)?;
+    let staging = std::env::temp_dir().join(format!(
+        "doubleslash_repair_{}-{}",
+        std::process::id(),
+        unique_nonce()
+    ));
+    let result = (|| -> Result<usize> {
+        let extracted = extract_7z(archive, &staging)?;
+        apply_repair(
+            install_dir,
+            &staging,
+            &extracted,
+            manifest,
+            damaged,
+            progress,
+        )
+    })();
+    let _ = clear_path(&staging);
+    result
+}
+
+fn unique_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn apply_repair<F>(
+    install_dir: &Path,
+    source_dir: &Path,
+    extracted: &HashMap<String, String>,
+    manifest: &HashMap<String, String>,
+    damaged: &[String],
+    mut progress: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, usize),
+{
+    ensure_archive_matches_manifest(extracted, manifest, damaged)?;
+    let total = damaged.len();
+    for (index, rel) in damaged.iter().enumerate() {
+        let src = manifest_disk_path(source_dir, rel);
+        let dest = manifest_disk_path(install_dir, rel);
+        replace_file(&src, &dest, install_dir)?;
+        progress(index + 1, total);
+    }
+    confirm_repair(install_dir, manifest, total)
+}
+
+/// Repair from an already extracted tree.
+#[cfg(test)]
+fn repair_from_tree<F>(
+    install_dir: &Path,
+    source_dir: &Path,
+    manifest: &HashMap<String, String>,
+    damaged: &[String],
+    progress: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, usize),
+{
+    let _lock = InstallLock::acquire(install_dir)?;
+    let mut extracted = HashMap::new();
+    collect_files(source_dir, source_dir, &mut extracted)?;
+    apply_repair(
+        install_dir,
+        source_dir,
+        &extracted,
+        manifest,
+        damaged,
+        progress,
+    )
+}
+
+fn ensure_archive_matches_manifest(
+    extracted: &HashMap<String, String>,
+    manifest: &HashMap<String, String>,
+    damaged: &[String],
+) -> Result<()> {
+    let mut problems = Vec::new();
+    for rel in damaged {
+        if !entry_name_is_safe(rel) {
+            problems.push(format!("{rel}: refusing an unsafe manifest path"));
+            continue;
+        }
+        let Some(expected) = manifest.get(rel) else {
+            problems.push(format!("{rel}: not listed in the installed manifest"));
+            continue;
+        };
+        match extracted.get(rel) {
+            None => problems.push(format!("{rel}: missing from the repair archive")),
+            Some(actual) if actual == expected => {}
+            Some(actual) => problems.push(format!(
+                "{rel}: archive hash {actual} does not match the installed manifest ({expected})"
+            )),
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let extra = problems.len().saturating_sub(12);
+    if extra > 0 {
+        problems.truncate(12);
+        problems.push(format!("and {extra} more"));
+    }
+    bail!(
+        "Repair archive does not match the installed version. No files were changed.\n{}",
+        problems.join("\n")
+    )
+}
+
+fn manifest_disk_path(root: &Path, rel: &str) -> PathBuf {
+    root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+fn confirm_repair(
+    install_dir: &Path,
+    manifest: &HashMap<String, String>,
+    copied: usize,
+) -> Result<usize> {
+    let report = verify_install(install_dir, manifest, |_, _| {})?;
+    if !report.is_ok() {
+        bail!(
+            "Repair copied {copied} file(s), but {} are still damaged ({} changed, {} missing). The installation was not repaired.",
+            report.damaged_count(),
+            report.changed.len(),
+            report.missing.len()
+        );
+    }
+    if !install_is_readable(install_dir) {
+        bail!(
+            "Repair copied {copied} file(s), but DoubleSlash cannot be launched from {}. The installation was not repaired.",
+            install_dir.display()
+        );
+    }
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -1001,8 +1514,343 @@ mod tests {
             !dest.join("stale-marker.txt").exists(),
             "a replaced install must not keep files from the previous tree"
         );
+        let manifest = crate::manifest::read_manifest(&dest.join("manifest.json"))
+            .expect("manifest reads")
+            .expect("a replaced install keeps a repair manifest");
+        assert!(
+            manifest
+                .files
+                .keys()
+                .any(|path| path.ends_with("DoubleSlash.exe")),
+            "the manifest must name the installed executable"
+        );
         assert!(!root.path().join("doubleslash_nightly.incoming").exists());
         assert!(!root.path().join("doubleslash_nightly.previous").exists());
+        assert!(!root.path().join("doubleslash_nightly.recover").exists());
+        assert!(!root.path().join("doubleslash_nightly.lock").exists());
+        let leftovers: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let text = name.to_string_lossy();
+                text.contains("incoming") || text.contains(".recover") || text.ends_with(".lock")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn install_lock_replaces_a_dead_owner_and_blocks_a_live_one() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+
+        let held = InstallLock::acquire(&dest).unwrap();
+        assert!(
+            InstallLock::try_acquire(&dest).unwrap().is_some(),
+            "the holding process can re-enter its own lock"
+        );
+        drop(held);
+        assert!(!sibling_path(&dest, "lock").exists());
+
+        let lock_dir = sibling_path(&dest, "lock");
+        fs::create_dir_all(&lock_dir).unwrap();
+        fs::write(lock_dir.join("pid"), "0").unwrap();
+        let stolen = InstallLock::acquire(&dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(lock_dir.join("pid")).unwrap(),
+            std::process::id().to_string()
+        );
+        drop(stolen);
+        assert!(!lock_dir.exists());
+
+        fs::create_dir_all(&lock_dir).unwrap();
+        let other = if cfg!(windows) { 4u32 } else { 1u32 };
+        fs::write(lock_dir.join("pid"), other.to_string()).unwrap();
+        let err = match InstallLock::acquire(&dest) {
+            Ok(lock) => panic!(
+                "a live owner must block the lock, got {}",
+                lock.path.display()
+            ),
+            Err(err) => err,
+        };
+        assert!(format!("{err:#}").contains("Another installer"), "{err:#}");
+        assert_eq!(
+            fs::read_to_string(lock_dir.join("pid")).unwrap(),
+            other.to_string()
+        );
+    }
+
+    #[test]
+    fn a_swap_that_stops_before_publish_is_restored() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DoubleSlash.exe"), b"old-client").unwrap();
+
+        let mut lock = InstallLock::acquire(&dest).unwrap();
+        let previous = begin_directory_swap(&dest, &mut |_| {}).unwrap();
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read(previous.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+        assert!(recover_marker_path(&dest).is_file());
+        // A crash does not run the lock's Drop. Leave the directory owned by a dead pid.
+        lock.release = false;
+        drop(lock);
+        fs::write(sibling_path(&dest, "lock").join("pid"), "0").unwrap();
+
+        assert!(recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+        assert!(!recover_marker_path(&dest).exists());
+        assert!(!previous.exists());
+        assert!(!sibling_path(&dest, "lock").exists());
+    }
+
+    #[test]
+    fn a_readable_install_is_not_replaced_by_the_previous_tree() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DoubleSlash.exe"), b"new-client").unwrap();
+        let mut files = HashMap::new();
+        files.insert("DoubleSlash.exe".into(), "new-hash".into());
+        crate::manifest::write_manifest(&dest, &files, &dest.join("manifest.json")).unwrap();
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+        write_recover_marker(&dest, &previous).unwrap();
+
+        assert!(!recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"new-client"
+        );
+        assert!(!previous.exists());
+        assert!(!recover_marker_path(&dest).exists());
+    }
+
+    #[test]
+    fn a_published_tree_without_a_manifest_is_restored() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_nightly");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DoubleSlash.exe"), b"new-client").unwrap();
+
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+        let mut files = HashMap::new();
+        files.insert("DoubleSlash.exe".into(), "old-hash".into());
+        crate::manifest::write_manifest(&previous, &files, &previous.join("manifest.json"))
+            .unwrap();
+        write_recover_marker(&dest, &previous).unwrap();
+
+        assert!(recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+        assert!(dest.join("manifest.json").is_file());
+        assert!(!recover_marker_path(&dest).exists());
+        assert!(!previous.exists());
+    }
+
+    #[test]
+    fn a_readable_install_without_a_marker_keeps_a_stray_previous_tree() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DoubleSlash.exe"), b"current-client").unwrap();
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+
+        assert!(!recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"current-client"
+        );
+        assert_eq!(
+            fs::read(previous.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+    }
+
+    #[test]
+    fn a_failed_manifest_write_restores_the_previous_tree() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_nightly");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DoubleSlash.exe"), b"new-client").unwrap();
+        // A directory where the manifest file must go makes the atomic replace fail.
+        fs::create_dir_all(dest.join("manifest.json")).unwrap();
+
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+        let mut files = HashMap::new();
+        files.insert("DoubleSlash.exe".into(), "old-hash".into());
+        crate::manifest::write_manifest(&previous, &files, &previous.join("manifest.json"))
+            .unwrap();
+        write_recover_marker(&dest, &previous).unwrap();
+
+        let err = seal_replaced_install(&dest, &files, Some(&previous)).unwrap_err();
+        assert!(
+            format!("{err:#}").to_lowercase().contains("manifest"),
+            "{err:#}"
+        );
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+        assert!(dest.join("manifest.json").is_file());
+        assert!(!recover_marker_path(&dest).exists());
+        assert!(!previous.exists());
+    }
+
+    #[test]
+    fn a_missing_install_is_restored_from_previous_without_a_marker() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+
+        assert!(recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_install_is_replaced_by_the_previous_tree() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+        write_recover_marker(&dest, &previous).unwrap();
+
+        assert!(recover_interrupted_swap(&dest).unwrap());
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
+        assert!(!recover_marker_path(&dest).exists());
+    }
+
+    #[test]
+    fn repair_restores_a_file_only_when_the_archive_hash_matches() {
+        let work = TempDir::new().unwrap();
+        let archive = work.path().join("app.7z");
+        pack_bundle(&work.path().join("src"), b"original-client", &archive);
+
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        let extracted = extract_replacing(&archive, &dest, |_, _| {}, |_| {}).unwrap();
+        let exe_rel = extracted
+            .keys()
+            .find(|path| path.ends_with("DoubleSlash.exe"))
+            .unwrap()
+            .clone();
+        let exe = dest.join(exe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        fs::write(&exe, b"tampered").unwrap();
+
+        let restored =
+            repair_from_archive(&archive, &dest, &extracted, &[exe_rel], |_, _| {}).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(fs::read(&exe).unwrap(), b"original-client");
+    }
+
+    #[test]
+    fn repair_copies_nothing_when_the_archive_is_a_different_version() {
+        let work = TempDir::new().unwrap();
+        let original = work.path().join("original.7z");
+        let other = work.path().join("other.7z");
+        pack_bundle(&work.path().join("a"), b"original-client", &original);
+        pack_bundle(&work.path().join("b"), b"other-client", &other);
+
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        let extracted = extract_replacing(&original, &dest, |_, _| {}, |_| {}).unwrap();
+        let exe_rel = extracted
+            .keys()
+            .find(|path| path.ends_with("DoubleSlash.exe"))
+            .unwrap()
+            .clone();
+        let exe = dest.join(exe_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        fs::write(&exe, b"tampered").unwrap();
+
+        let err =
+            repair_from_archive(&other, &dest, &extracted, &[exe_rel], |_, _| {}).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("No files were changed"), "{text}");
+        assert_eq!(fs::read(&exe).unwrap(), b"tampered");
+    }
+
+    #[test]
+    fn repair_copies_nothing_when_a_damaged_file_is_missing() {
+        let root = TempDir::new().unwrap();
+        let install = root.path().join("app");
+        let source = root.path().join("source");
+        fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(install.join("DoubleSlash.exe"), b"still-here").unwrap();
+        fs::write(source.join("DoubleSlash.exe"), b"still-here").unwrap();
+
+        let mut manifest = HashMap::new();
+        manifest.insert(
+            "DoubleSlash.exe".into(),
+            hash_file(&install.join("DoubleSlash.exe")).unwrap(),
+        );
+        manifest.insert("DoubleSlash/missing.dll".into(), "abc".into());
+
+        let err = repair_from_tree(
+            &install,
+            &source,
+            &manifest,
+            &["DoubleSlash/missing.dll".into()],
+            |_, _| {},
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("missing from the repair archive"), "{text}");
+        assert!(text.contains("No files were changed"), "{text}");
+        assert_eq!(
+            fs::read(install.join("DoubleSlash.exe")).unwrap(),
+            b"still-here"
+        );
+    }
+
+    #[test]
+    fn restore_current_install_puts_the_recorded_version_back() {
+        let root = TempDir::new().unwrap();
+        let base = root.path();
+        let dest = crate::state::version_dir(base, "1.2.3");
+        let previous = sibling_path(&dest, "previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("DoubleSlash.exe"), b"old-client").unwrap();
+
+        let mut state = crate::state::InstallState::empty();
+        state.add_version("1.2.3", &dest);
+        crate::state::write_state(base, &state).unwrap();
+
+        restore_current_install(base).unwrap();
+        assert_eq!(
+            fs::read(dest.join("DoubleSlash.exe")).unwrap(),
+            b"old-client"
+        );
     }
 
     fn pack_bundle(dir: &Path, exe_bytes: &[u8], archive: &Path) {

@@ -34,7 +34,7 @@ pub fn write_manifest(
         files: files.clone(),
     };
     let json = serde_json::to_string_pretty(&m)?;
-    fs::write(manifest_path, json)
+    crate::state::atomic_write(manifest_path, json.as_bytes())
         .with_context(|| format!("Failed to write manifest: {}", manifest_path.display()))?;
     Ok(())
 }

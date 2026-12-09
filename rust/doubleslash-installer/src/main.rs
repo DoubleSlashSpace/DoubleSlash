@@ -119,7 +119,8 @@ struct Cli {
     #[arg(long)]
     kill: bool,
 
-    /// Repair the current installation (verify and re-extract changed/missing files)
+    /// Repair the current installation from the installed version's manifest.
+    /// A local archive is used only when every replaced file hashes to that manifest.
     #[arg(long)]
     repair: bool,
 
@@ -188,19 +189,59 @@ fn archive_pick_rank(path: &std::path::Path) -> (u8, u64, u64, u64) {
     (0, 0, 0, 0)
 }
 
-/// Look for a DoubleSlash client .7z next to the running executable.
-fn detect_archive() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
+/// DoubleSlash client archives next to the running executable, newest semver first.
+pub(crate) fn detect_archives() -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
     let mut candidates: Vec<_> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| is_client_archive(p))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| is_client_archive(path))
         .collect();
 
     candidates.sort_by_key(|path| std::cmp::Reverse(archive_pick_rank(path)));
-    candidates.into_iter().next()
+    candidates
+}
+
+/// Look for a DoubleSlash client .7z next to the running executable.
+fn detect_archive() -> Option<PathBuf> {
+    detect_archives().into_iter().next()
+}
+
+fn is_nightly_client_archive(path: &std::path::Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case(github::WINDOWS_CLIENT_NIGHTLY_7Z.trim_end_matches(".7z"))
+        })
+}
+
+/// Choose a repair archive. An explicit path is used as given. Auto-detection
+/// accepts only an archive whose name is the installed version, so a newer
+/// archive sitting beside the installer is not applied over an older tree.
+pub(crate) fn pick_repair_archive(
+    explicit: Option<PathBuf>,
+    found: Vec<PathBuf>,
+    installed_version: &str,
+    nightly: bool,
+) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if nightly || installed_version.eq_ignore_ascii_case("nightly") {
+        return found
+            .into_iter()
+            .find(|path| is_nightly_client_archive(path));
+    }
+    found
+        .into_iter()
+        .find(|path| detect_version_from_archive(path).as_deref() == Some(installed_version))
 }
 
 /// Validate a .7z archive against a .sha256 sidecar file if one exists.
@@ -298,6 +339,15 @@ fn main() -> anyhow::Result<()> {
 
     init_logging(&base_dir);
 
+    // A swap that exited after moving the live directory aside leaves that
+    // tree on disk under a sibling name. Put it back before launch or repair.
+    if !cli.uninstall {
+        if let Err(err) = extract::restore_current_install(&base_dir) {
+            log!("Could not restore an interrupted update: {err:#}");
+            return Err(err);
+        }
+    }
+
     // For CLI-only modes, re-attach to the parent console so output is visible.
     if cli.silent || cli.uninstall {
         attach_parent_console();
@@ -332,7 +382,7 @@ fn main() -> anyhow::Result<()> {
     if cli.repair {
         if cli.silent {
             attach_parent_console();
-            return run_repair_silent(&base_dir);
+            return run_repair_silent(&base_dir, cli.archive);
         }
         let install_state =
             state::read_state(&base_dir).unwrap_or_else(|_| state::InstallState::empty());
@@ -508,13 +558,15 @@ fn run_update_and_relaunch(
     log!("Updating to v{}…", release.version);
 
     if silent {
-        // Download, extract, update state, launch — all non-interactive
-        let temp = std::env::temp_dir().join(&release.archive_name);
-        github::download_file(&release.archive_url, &temp, |_, _| {})?;
+        // Download, extract, update state, launch — all non-interactive.
+        // The archive file is unique to this run and removed when it ends.
+        let download = github::OwnedDownload::new(&release.archive_name);
+        let temp = download.path();
+        github::download_file(&release.archive_url, temp, |_, _| {})?;
 
         let archive_sha256 = if !release.sha256_url.is_empty() {
             let expected = github::fetch_sha256(&release.sha256_url)?;
-            github::verify_download(&temp, &expected)?;
+            github::verify_download(temp, &expected)?;
             expected
         } else {
             String::new()
@@ -524,7 +576,7 @@ fn run_update_and_relaunch(
         if !release.manifest_url.is_empty() {
             let raw_json = github::fetch_release_manifest(&release.manifest_url)
                 .with_context(|| format!("Failed to fetch {}", release.manifest_url))?;
-            let archive_hash = extract::hash_file(&temp)?;
+            let archive_hash = extract::hash_file(temp)?;
             release_manifest::verify_archive_hash(
                 &raw_json,
                 nightly,
@@ -546,14 +598,19 @@ fn run_update_and_relaunch(
 
         let ver_dir = state::version_dir(base_dir, &release.version);
         std::fs::create_dir_all(&ver_dir)?;
-        extract::extract_replacing(
-            &temp,
+        let extracted = extract::extract_replacing(
+            temp,
             &ver_dir,
             |_, _| {},
             |status| {
                 log!("{status}");
             },
         )?;
+        // extract_replacing writes this manifest before it deletes the previous
+        // directory. Writing it again keeps the same map in place before state
+        // is updated.
+        let manifest_path = ver_dir.join("manifest.json");
+        manifest::write_manifest(&ver_dir, &extracted, &manifest_path)?;
 
         // Remove old versions
         let old: Vec<_> = st.old_versions().into_iter().cloned().collect();
@@ -651,7 +708,7 @@ fn run_silent(
 }
 
 /// --repair --silent: verify and repair the current installation from CLI.
-fn run_repair_silent(base_dir: &std::path::Path) -> anyhow::Result<()> {
+fn run_repair_silent(base_dir: &std::path::Path, archive: Option<PathBuf>) -> anyhow::Result<()> {
     let st = state::read_state(base_dir)?;
     if st.current_version.is_empty() {
         anyhow::bail!("No installed version found. Run the installer normally first.");
@@ -680,6 +737,12 @@ fn run_repair_silent(base_dir: &std::path::Path) -> anyhow::Result<()> {
     })?;
 
     if report.is_ok() {
+        if !extract::install_is_readable(&ver_dir) {
+            anyhow::bail!(
+                "The manifest matches, but DoubleSlash cannot be launched from {}. Try a full reinstall.",
+                ver_dir.display()
+            );
+        }
         log!("All {} files intact — nothing to repair.", report.checked);
         return Ok(());
     }
@@ -690,48 +753,37 @@ fn run_repair_silent(base_dir: &std::path::Path) -> anyhow::Result<()> {
         report.missing.len()
     );
 
-    // Look for a local archive
-    let archive = detect_archive().ok_or_else(|| {
+    let archive = pick_repair_archive(
+        archive,
+        detect_archives(),
+        &st.current_version,
+        st.is_nightly_channel(),
+    )
+    .ok_or_else(|| {
         anyhow::anyhow!(
-            "No .7z archive found next to the installer. \
-             Place the matching archive alongside the installer or use --archive."
+            "No local archive matches installed v{}. \
+             Place that archive next to the installer or pass --archive. \
+             Repair will not use a different version.",
+            st.current_version
         )
     })?;
 
     log!("Extracting {} for repair\u{2026}", archive.display());
-    let staging_dir =
-        std::env::temp_dir().join(format!("doubleslash_repair_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    std::fs::create_dir_all(&staging_dir)?;
-
-    extract::extract_7z(&archive, &staging_dir)?;
-
-    let damaged_set: std::collections::HashSet<&str> = report
-        .changed
-        .iter()
-        .chain(report.missing.iter())
-        .map(|s| s.as_str())
-        .collect();
-
     if processes::install_dir_busy(&ver_dir) {
         log!("Closing DoubleSlash so the repair can replace files it has open\u{2026}");
         processes::ensure_install_dir_writable(&ver_dir)?;
     }
 
-    let mut repaired = 0usize;
-    for rel_path in &damaged_set {
-        let src = staging_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let dest = ver_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-
-        if src.exists() {
-            extract::replace_file(&src, &dest, &ver_dir)?;
-            repaired += 1;
-        } else {
-            log!("  warning: {} not found in archive — skipping", rel_path);
-        }
-    }
-
-    let _ = std::fs::remove_dir_all(&staging_dir);
+    let damaged: Vec<String> = report
+        .changed
+        .iter()
+        .chain(report.missing.iter())
+        .cloned()
+        .collect();
+    let repaired =
+        extract::repair_from_archive(&archive, &ver_dir, &m.files, &damaged, |done, total| {
+            log!("  restored {done}/{total}");
+        })?;
     log!("Repair complete — {repaired} file(s) restored.");
     Ok(())
 }
@@ -815,5 +867,35 @@ mod tests {
         std::fs::write(ver_dir.join("DoubleSlash.exe"), b"test").expect("exe marker");
 
         assert_eq!(launchable_current_dir(&st), Some(ver_dir.as_path()));
+    }
+
+    #[test]
+    fn pick_repair_archive_uses_an_explicit_path() {
+        let chosen = PathBuf::from("given.7z");
+        assert_eq!(
+            pick_repair_archive(Some(chosen.clone()), Vec::new(), "1.0.0", false),
+            Some(chosen)
+        );
+    }
+
+    #[test]
+    fn pick_repair_archive_requires_the_installed_version_name() {
+        let found = vec![
+            PathBuf::from("DoubleSlash-2.0.0-win64.7z"),
+            PathBuf::from("DoubleSlash-1.0.467.0-win64.7z"),
+            PathBuf::from("DoubleSlash-nightly-win64.7z"),
+        ];
+        assert_eq!(
+            pick_repair_archive(None, found.clone(), "1.0.467.0", false),
+            Some(PathBuf::from("DoubleSlash-1.0.467.0-win64.7z"))
+        );
+        assert_eq!(
+            pick_repair_archive(None, found.clone(), "9.9.9", false),
+            None
+        );
+        assert_eq!(
+            pick_repair_archive(None, found, "nightly", true),
+            Some(PathBuf::from("DoubleSlash-nightly-win64.7z"))
+        );
     }
 }

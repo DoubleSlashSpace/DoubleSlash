@@ -236,7 +236,12 @@ was already discovered or prevent you from applying that update manually.
 **How to limit:** Turn off *Check for updates automatically* in Settings. You
 can additionally block outbound HTTPS to `api.github.com`. When you choose to
 apply an update, `doubleslash-installer` downloads release archives, checksums, and
-(when published) `releases_manifest.json` from GitHub.
+(when published) `releases_manifest.json` from GitHub. Repair of a stable
+installation, when no local archive is provided, requests
+`https://api.github.com/repos/DoubleSlashSpace/DoubleSlash/releases/tags/<installed-version>`
+for that installed version. It does not request the latest release to patch an
+older installation. Nightly repair downloads the published nightly archive only
+when its hash matches the hash recorded at install time.
 
 ### UPnP port mapping — desktop only
 

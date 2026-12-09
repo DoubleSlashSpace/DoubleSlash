@@ -1207,13 +1207,14 @@ fn run_download_and_install(
     }
     ctx.request_repaint();
 
-    // 2. Download to temp
-    let temp_dir = std::env::temp_dir();
-    let dest = temp_dir.join(&release.archive_name);
+    // 2. Download to a per-run file. The install lock is taken later, during
+    //    extraction, so this path must not be one another installer can overwrite.
+    let download = github::OwnedDownload::new(&release.archive_name);
+    let dest = download.path();
 
     let dl_state = app_state.clone();
     let dl_ctx = ctx.clone();
-    github::download_file(&release.archive_url, &dest, move |bytes, total| {
+    github::download_file(&release.archive_url, dest, move |bytes, total| {
         if let Ok(mut st) = dl_state.lock() {
             st.download_bytes = bytes;
             st.download_total = total;
@@ -1231,7 +1232,7 @@ fn run_download_and_install(
         ctx.request_repaint();
 
         let expected = github::fetch_sha256(&release.sha256_url)?;
-        github::verify_download(&dest, &expected)?;
+        github::verify_download(dest, &expected)?;
         archive_sha256 = expected;
     }
 
@@ -1244,7 +1245,7 @@ fn run_download_and_install(
         ctx.request_repaint();
 
         let raw_json = github::fetch_release_manifest(&release.manifest_url)?;
-        let archive_hash = extract::hash_file(&dest)?;
+        let archive_hash = extract::hash_file(dest)?;
         release_manifest::verify_archive_hash(
             &raw_json,
             nightly,
@@ -1279,7 +1280,7 @@ fn run_download_and_install(
     std::fs::create_dir_all(&ver_dir)?;
 
     let extracted: HashMap<String, String> = extract::extract_replacing(
-        &dest,
+        dest,
         &ver_dir,
         |count, total| {
             if let Ok(mut st) = app_state.lock() {
@@ -1394,6 +1395,12 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
     })?;
 
     if report.is_ok() {
+        if !extract::install_is_readable(&ver_dir) {
+            anyhow::bail!(
+                "The manifest matches, but DoubleSlash cannot be launched from {}. Try a full reinstall.",
+                ver_dir.display()
+            );
+        }
         {
             let mut st = app_state.lock().unwrap();
             st.progress_text = format!(
@@ -1405,8 +1412,16 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
         return Ok(());
     }
 
-    // 3. We have damaged files — need an archive to repair from
-    let damaged = report.damaged_count();
+    // 3. Damaged files are replaced only from an archive of this version.
+    //    A local archive is checked file-by-file. A download is the release
+    //    for the installed version, never the newest release on the channel.
+    let damaged_paths: Vec<String> = report
+        .changed
+        .iter()
+        .chain(report.missing.iter())
+        .cloned()
+        .collect();
+    let damaged = damaged_paths.len();
     {
         let mut st = app_state.lock().unwrap();
         st.repair_damaged = damaged;
@@ -1418,71 +1433,30 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
     }
     ctx.request_repaint();
 
-    // Look for a local archive or try to download one
-    let archive = {
+    let picked = {
         let st = app_state.lock().unwrap();
-        st.archive.clone()
-    }
-    .or_else(crate::detect_archive);
-
-    let archive = if let Some(arc) = archive {
-        arc
+        crate::pick_repair_archive(
+            st.archive.clone(),
+            crate::detect_archives(),
+            &installed_version,
+            st.nightly,
+        )
+    };
+    // A downloaded archive is removed when this guard drops. A local archive
+    // the user supplied is not owned here and must stay on disk.
+    let (archive, owned_download) = if let Some(arc) = picked {
+        (arc, None)
     } else {
-        // Try downloading the matching version from GitHub
-        let (repo, nightly) = {
-            let st = app_state.lock().unwrap();
-            (st.repo.clone(), st.nightly)
-        };
-        let release = github::fetch_release(&repo, nightly)?;
-        let temp = std::env::temp_dir().join(&release.archive_name);
-
-        {
-            let mut st = app_state.lock().unwrap();
-            st.progress_text = format!("Downloading {} for repair\u{2026}", release.archive_name);
-        }
-        ctx.request_repaint();
-
-        let dl_state = app_state.clone();
-        let dl_ctx = ctx.clone();
-        github::download_file(&release.archive_url, &temp, move |bytes, total| {
-            if let Ok(mut st) = dl_state.lock() {
-                st.download_bytes = bytes;
-                st.download_total = total;
-            }
-            dl_ctx.request_repaint();
-        })?;
-
-        if !release.sha256_url.is_empty() {
-            let expected = github::fetch_sha256(&release.sha256_url)?;
-            github::verify_download(&temp, &expected)?;
-        }
-
-        temp
+        let owned = download_repair_archive(app_state, ctx, &installed_version)?;
+        let path = owned.path().to_path_buf();
+        (path, Some(owned))
     };
 
-    // 4. Extract only damaged files from the archive into a temp dir, then
-    //    copy them over.  sevenz-rust extracts the full archive, so we
-    //    extract to a staging dir and cherry-pick the needed files.
     {
         let mut st = app_state.lock().unwrap();
         st.progress_text = "Extracting archive for repair\u{2026}".into();
     }
     ctx.request_repaint();
-
-    let staging_dir =
-        std::env::temp_dir().join(format!("doubleslash_repair_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging_dir); // clean any prior run
-    std::fs::create_dir_all(&staging_dir)?;
-
-    extract::extract_7z(&archive, &staging_dir)?;
-
-    // Build the set of files to replace
-    let damaged_set: std::collections::HashSet<&str> = report
-        .changed
-        .iter()
-        .chain(report.missing.iter())
-        .map(|s| s.as_str())
-        .collect();
 
     if crate::processes::install_dir_busy(&ver_dir) {
         let mut st = app_state.lock().unwrap();
@@ -1493,28 +1467,20 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
         crate::processes::ensure_install_dir_writable(&ver_dir)?;
     }
 
-    let mut repaired = 0usize;
-    for rel_path in &damaged_set {
-        let src = staging_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let dest = ver_dir.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-
-        if src.exists() {
-            extract::replace_file(&src, &dest, &ver_dir)?;
-            repaired += 1;
-
+    let repaired = extract::repair_from_archive(
+        &archive,
+        &ver_dir,
+        &m.files,
+        &damaged_paths,
+        |done, total| {
             if let Ok(mut st) = app_state.lock() {
-                st.progress_text = format!("Repaired {repaired} / {damaged} files\u{2026}");
+                st.progress_text = format!("Repaired {done} / {total} files\u{2026}");
             }
             ctx.request_repaint();
-        } else {
-            eprintln!("Repair: cannot find {rel_path} in archive — skipping");
-        }
-    }
+        },
+    )?;
+    drop(owned_download);
 
-    // 5. Clean up staging directory
-    let _ = std::fs::remove_dir_all(&staging_dir);
-
-    // 6. Update progress
     {
         let mut st = app_state.lock().unwrap();
         st.progress_text = format!("Repair complete — {repaired} file(s) restored.");
@@ -1522,6 +1488,92 @@ fn run_repair(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> anyhow::
     }
 
     Ok(())
+}
+
+/// Download the archive for the installed version. A newer channel release is
+/// refused before any file is replaced.
+fn download_repair_archive(
+    app_state: &Arc<Mutex<AppState>>,
+    ctx: &egui::Context,
+    installed_version: &str,
+) -> anyhow::Result<github::OwnedDownload> {
+    let (repo, nightly, base_dir) = {
+        let st = app_state.lock().unwrap();
+        (st.repo.clone(), st.nightly, st.base_dir.clone())
+    };
+    let ist = state::read_state(&base_dir)?;
+
+    let release = if nightly {
+        if ist.archive_sha256.is_empty() {
+            anyhow::bail!(
+                "This nightly installation has no recorded archive hash, and no local archive was provided. \
+                 Place the .7z this version was installed from next to the installer, or pass --archive. \
+                 Repair will not download the current nightly."
+            );
+        }
+        let release = github::fetch_nightly_release()?;
+        let remote = if !release.sha256_url.is_empty() {
+            github::fetch_sha256(&release.sha256_url)?
+        } else {
+            github::nightly_remote_hash(&release)?
+        };
+        if !remote.eq_ignore_ascii_case(&ist.archive_sha256) {
+            anyhow::bail!(
+                "The published nightly archive does not match this installation. \
+                 Repair will not replace files from a different build. \
+                 Place the original .7z next to the installer, or pass --archive."
+            );
+        }
+        release
+    } else {
+        github::fetch_release_for_version(&repo, installed_version)?
+    };
+
+    let download = github::OwnedDownload::new(&release.archive_name);
+    {
+        let mut st = app_state.lock().unwrap();
+        st.progress_text = format!("Downloading {} for repair\u{2026}", release.archive_name);
+    }
+    ctx.request_repaint();
+
+    let dl_state = app_state.clone();
+    let dl_ctx = ctx.clone();
+    github::download_file(
+        &release.archive_url,
+        download.path(),
+        move |bytes, total| {
+            if let Ok(mut st) = dl_state.lock() {
+                st.download_bytes = bytes;
+                st.download_total = total;
+            }
+            dl_ctx.request_repaint();
+        },
+    )?;
+
+    let expected = if nightly {
+        ist.archive_sha256
+    } else if !release.sha256_url.is_empty() {
+        github::fetch_sha256(&release.sha256_url)?
+    } else {
+        String::new()
+    };
+    let expected = expected.to_lowercase();
+    if !expected.is_empty() {
+        github::verify_download(download.path(), &expected)?;
+    }
+    if !nightly && !release.manifest_url.is_empty() {
+        let raw_json = github::fetch_release_manifest(&release.manifest_url)?;
+        let archive_hash = extract::hash_file(download.path())?;
+        release_manifest::verify_archive_hash(
+            &raw_json,
+            false,
+            &release.version,
+            github::current_platform_id(),
+            &archive_hash,
+        )?;
+    }
+
+    Ok(download)
 }
 
 // ── Background: install from a local archive ────────────────────────────
