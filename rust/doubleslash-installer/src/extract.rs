@@ -3,7 +3,9 @@ use sevenz_rust2::{decompress_file_with_extract_fn, default_entry_extract_fn, Ar
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Extract a .7z archive into `dest_dir`.
 /// Returns a map of relative paths → SHA-256 hex digests for all extracted files.
@@ -388,13 +390,26 @@ fn unique_sibling(dir: &Path, label: &str) -> PathBuf {
 
 /// Exclusive lock for one install directory, held across extraction and publication.
 ///
-/// The lock is a directory next to the destination. `create_dir` is the atomic
-/// claim. A lock whose owner process is gone is taken over; a live owner makes
-/// the new run stop instead of deleting the staging files the owner is using.
+/// The lock is an open file next to the destination. `LockFileEx` on Windows
+/// and `flock` elsewhere own that file for as long as the handle is open, and
+/// the kernel drops the lock when the process exits. A crashed installer
+/// therefore leaves a file that the next run can lock. The file is not deleted
+/// in order to take it: two runs that both saw a stale directory used to each
+/// remove the lock the other had just created.
 struct InstallLock {
     path: PathBuf,
-    /// False when this guard is a re-entry by the process that already holds it.
-    release: bool,
+}
+
+struct HeldInstallLock {
+    // Held open so the kernel keeps the exclusive lock until the last guard drops.
+    _file: fs::File,
+    holders: usize,
+}
+
+fn held_install_locks() -> &'static Mutex<HashMap<PathBuf, HeldInstallLock>> {
+    use std::sync::OnceLock;
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, HeldInstallLock>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl InstallLock {
@@ -411,52 +426,180 @@ impl InstallLock {
     /// `Ok(None)` when another live installer holds the lock.
     fn try_acquire(dest: &Path) -> Result<Option<Self>> {
         let path = sibling_path(dest, "lock");
-        for _ in 0..3 {
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let recorded = fs::write(path.join("pid"), std::process::id().to_string());
-                    if let Err(err) = recorded {
-                        let _ = fs::remove_dir_all(&path);
-                        return Err(err).with_context(|| {
-                            format!("Failed to record the install lock in {}", path.display())
-                        });
-                    }
-                    return Ok(Some(Self {
-                        path,
-                        release: true,
-                    }));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Some(owner) = read_lock_owner(&path) {
-                        if owner == std::process::id() {
-                            return Ok(Some(Self {
-                                path,
-                                release: false,
-                            }));
-                        }
-                        if process_alive(owner) {
-                            return Ok(None);
-                        }
-                    } else if lock_is_fresh(&path) {
-                        return Ok(None);
-                    }
-                    let _ = fs::remove_dir_all(&path);
-                }
-                Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("Failed to lock {} for update", dest.display()));
+        {
+            let mut held = held_install_locks()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = held.get_mut(&path) {
+                entry.holders += 1;
+                return Ok(Some(Self { path }));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        // Installers before the handle lock used a directory. Take it over
+        // only when its owner is gone. A live directory is left alone.
+        if path.is_dir() {
+            if legacy_dir_blocks(&path) {
+                return Ok(None);
+            }
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound || path.is_file() => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to replace the old install lock at {}",
+                            path.display()
+                        )
+                    });
                 }
             }
         }
-        bail!("Could not lock {} for update", dest.display())
+        let Some(file) = try_lock_file(&path)? else {
+            return Ok(None);
+        };
+        let mut held = held_install_locks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = held.get_mut(&path) {
+            // This process already published the lock while we were opening it.
+            drop(file);
+            entry.holders += 1;
+            return Ok(Some(Self { path }));
+        }
+        held.insert(
+            path.clone(),
+            HeldInstallLock {
+                _file: file,
+                holders: 1,
+            },
+        );
+        Ok(Some(Self { path }))
     }
 }
 
 impl Drop for InstallLock {
     fn drop(&mut self) {
-        if self.release {
-            let _ = fs::remove_dir_all(&self.path);
+        let mut held = held_install_locks()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(entry) = held.get_mut(&self.path) else {
+            return;
+        };
+        entry.holders = entry.holders.saturating_sub(1);
+        if entry.holders == 0 {
+            // Dropping the file closes the handle. The kernel releases the
+            // lock, including when the process exits without running this.
+            held.remove(&self.path);
         }
+    }
+}
+
+/// Lock one byte of `path`, creating the file when it is absent.
+///
+/// `Ok(None)` means another open handle already holds that byte. The returned
+/// file owns the lock until it is closed.
+fn try_lock_file(path: &Path) -> Result<Option<fs::File>> {
+    let file = open_lock_file(path)?;
+    if lock_handle(&file)? {
+        Ok(Some(file))
+    } else {
+        Ok(None)
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<fs::File> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        // Share read and write so a second installer can open the same file
+        // and fail the lock. Do not share delete: removing the path and
+        // creating a new file would lock a different object.
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+    };
+    #[cfg(not(windows))]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path);
+    file.with_context(|| format!("Failed to open the install lock {}", path.display()))
+}
+
+#[cfg(windows)]
+fn lock_handle(file: &fs::File) -> Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    // ERROR_LOCK_VIOLATION: another handle already owns this byte.
+    if error.raw_os_error() == Some(33) {
+        return Ok(false);
+    }
+    Err(error).context("Failed to lock the install directory")
+}
+
+#[cfg(unix)]
+fn lock_handle(file: &fs::File) -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock || matches!(error.raw_os_error(), Some(11 | 35)) {
+        return Ok(false);
+    }
+    Err(error).context("Failed to lock the install directory")
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+#[cfg(not(any(windows, unix)))]
+fn lock_handle(_file: &fs::File) -> Result<bool> {
+    bail!("Install locking is not available on this platform")
+}
+
+/// A directory left by an older installer that still owns it.
+fn legacy_dir_blocks(path: &Path) -> bool {
+    if let Some(owner) = read_lock_owner(path) {
+        process_alive(owner)
+    } else {
+        lock_is_fresh(path)
     }
 }
 
@@ -1527,14 +1670,17 @@ mod tests {
         assert!(!root.path().join("doubleslash_nightly.incoming").exists());
         assert!(!root.path().join("doubleslash_nightly.previous").exists());
         assert!(!root.path().join("doubleslash_nightly.recover").exists());
-        assert!(!root.path().join("doubleslash_nightly.lock").exists());
+        assert!(
+            root.path().join("doubleslash_nightly.lock").is_file(),
+            "the update lock stays as a file the next run can lock"
+        );
         let leftovers: Vec<_> = fs::read_dir(root.path())
             .unwrap()
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.file_name())
             .filter(|name| {
                 let text = name.to_string_lossy();
-                text.contains("incoming") || text.contains(".recover") || text.ends_with(".lock")
+                text.contains("incoming") || text.contains(".recover")
             })
             .collect();
         assert!(
@@ -1544,45 +1690,86 @@ mod tests {
     }
 
     #[test]
-    fn install_lock_replaces_a_dead_owner_and_blocks_a_live_one() {
+    fn install_lock_is_held_by_the_open_file_and_released_on_drop() {
         let root = TempDir::new().unwrap();
         let dest = root.path().join("doubleslash_1.0.0");
         fs::create_dir_all(&dest).unwrap();
+        let lock_path = sibling_path(&dest, "lock");
 
-        let held = InstallLock::acquire(&dest).unwrap();
+        let outer = InstallLock::acquire(&dest).unwrap();
+        let inner = InstallLock::try_acquire(&dest)
+            .unwrap()
+            .expect("the holding process can re-enter its own lock");
         assert!(
-            InstallLock::try_acquire(&dest).unwrap().is_some(),
-            "the holding process can re-enter its own lock"
+            try_lock_file(&lock_path).unwrap().is_none(),
+            "a second handle must not acquire the byte the open file owns"
         );
-        drop(held);
-        assert!(!sibling_path(&dest, "lock").exists());
+        #[cfg(windows)]
+        {
+            let err = fs::remove_file(&lock_path).expect_err("held lock file was deleted");
+            assert!(
+                io_error_is_sharing(&err),
+                "deleting the lock file must fail while the handle is open: {err}"
+            );
+        }
+        drop(outer);
+        assert!(
+            try_lock_file(&lock_path).unwrap().is_none(),
+            "the re-entered guard keeps the lock after the outer guard drops"
+        );
+        drop(inner);
+        assert!(
+            lock_path.is_file(),
+            "dropping the lock leaves the file behind"
+        );
+        let released = try_lock_file(&lock_path)
+            .unwrap()
+            .expect("closing the last handle releases the lock");
+        drop(released);
 
-        let lock_dir = sibling_path(&dest, "lock");
-        fs::create_dir_all(&lock_dir).unwrap();
-        fs::write(lock_dir.join("pid"), "0").unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir_all(&lock_path).unwrap();
+        fs::write(lock_path.join("pid"), "0").unwrap();
         let stolen = InstallLock::acquire(&dest).unwrap();
-        assert_eq!(
-            fs::read_to_string(lock_dir.join("pid")).unwrap(),
-            std::process::id().to_string()
+        assert!(
+            lock_path.is_file(),
+            "a dead directory lock becomes the file lock"
         );
+        assert!(try_lock_file(&lock_path).unwrap().is_none());
         drop(stolen);
-        assert!(!lock_dir.exists());
 
-        fs::create_dir_all(&lock_dir).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir_all(&lock_path).unwrap();
         let other = if cfg!(windows) { 4u32 } else { 1u32 };
-        fs::write(lock_dir.join("pid"), other.to_string()).unwrap();
+        fs::write(lock_path.join("pid"), other.to_string()).unwrap();
         let err = match InstallLock::acquire(&dest) {
-            Ok(lock) => panic!(
-                "a live owner must block the lock, got {}",
-                lock.path.display()
-            ),
+            Ok(_) => panic!("a live directory lock must block the new installer"),
             Err(err) => err,
         };
         assert!(format!("{err:#}").contains("Another installer"), "{err:#}");
+        assert!(lock_path.is_dir());
         assert_eq!(
-            fs::read_to_string(lock_dir.join("pid")).unwrap(),
+            fs::read_to_string(lock_path.join("pid")).unwrap(),
             other.to_string()
         );
+    }
+
+    #[test]
+    fn two_handles_cannot_both_lock_the_install_file() {
+        let root = TempDir::new().unwrap();
+        let dest = root.path().join("doubleslash_1.0.0");
+        fs::create_dir_all(&dest).unwrap();
+        let lock_path = sibling_path(&dest, "lock");
+        let (first, second) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| try_lock_file(&lock_path));
+            let right = scope.spawn(|| try_lock_file(&lock_path));
+            (
+                left.join().unwrap().unwrap(),
+                right.join().unwrap().unwrap(),
+            )
+        });
+        let wins = u8::from(first.is_some()) + u8::from(second.is_some());
+        assert_eq!(wins, 1, "exactly one open handle owns the install lock");
     }
 
     #[test]
@@ -1592,7 +1779,7 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("DoubleSlash.exe"), b"old-client").unwrap();
 
-        let mut lock = InstallLock::acquire(&dest).unwrap();
+        let lock = InstallLock::acquire(&dest).unwrap();
         let previous = begin_directory_swap(&dest, &mut |_| {}).unwrap();
         assert!(!dest.exists());
         assert_eq!(
@@ -1600,10 +1787,9 @@ mod tests {
             b"old-client"
         );
         assert!(recover_marker_path(&dest).is_file());
-        // A crash does not run the lock's Drop. Leave the directory owned by a dead pid.
-        lock.release = false;
+        // Process exit closes the handle. The lock file stays, and the next run can lock it.
         drop(lock);
-        fs::write(sibling_path(&dest, "lock").join("pid"), "0").unwrap();
+        assert!(sibling_path(&dest, "lock").is_file());
 
         assert!(recover_interrupted_swap(&dest).unwrap());
         assert_eq!(
@@ -1612,7 +1798,7 @@ mod tests {
         );
         assert!(!recover_marker_path(&dest).exists());
         assert!(!previous.exists());
-        assert!(!sibling_path(&dest, "lock").exists());
+        assert!(sibling_path(&dest, "lock").is_file());
     }
 
     #[test]
