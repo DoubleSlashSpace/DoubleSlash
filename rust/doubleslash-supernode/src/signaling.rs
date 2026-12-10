@@ -9,14 +9,26 @@ use std::sync::{Arc, Weak};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+};
 use tracing::{debug, error, info, warn};
 
 use crate::crypto::{b64url_decode, derive_peer_id, normalize_public_id};
 use crate::protocol::{MessageType, SignalingMessage};
 use doubleslash_features::device::{DeviceId, DeviceRoutes};
 use doubleslash_features::ReplayGuard;
+
+const MAX_SIGNALING_BYTES: usize = 256 * 1024;
+const MAX_WEBSOCKET_CONNECTIONS: usize = 512;
+const WEBSOCKET_UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WEBSOCKET_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn short_id(id: &str) -> &str {
+    &id[..id.floor_char_boundary(12)]
+}
 
 /// Bulk file-payload frames: the chunk stream and its terminating COMPLETE.
 ///
@@ -589,7 +601,7 @@ impl SignalingServer {
         raw: &str,
         endpoint: Option<(&str, Option<DeviceId>)>,
     ) -> Option<SignalingMessage> {
-        if raw.len() > 262_144 {
+        if raw.len() > MAX_SIGNALING_BYTES {
             warn!(
                 "Oversized relay signaling frame ({} bytes) — dropping",
                 raw.len()
@@ -599,9 +611,9 @@ impl SignalingServer {
         let parsed = SignalingMessage::from_json(raw).ok()?;
         if !parsed.verify() || !parsed.is_fresh(300.0) {
             warn!(
-                "Invalid signature/freshness on relay signaling {:?} from {} — dropping",
+                "Rejected relay signaling {:?}: invalid signature or freshness ({} bytes)",
                 parsed.msg_type,
-                &parsed.sender[..12.min(parsed.sender.len())],
+                raw.len(),
             );
             return None;
         }
@@ -670,17 +682,22 @@ impl SignalingServer {
         let our_id = self.our_id.clone();
         let replay_guard = self.replay_guard.clone();
         let shutdown_tx = self.shutdown_tx.clone();
+        let connections = Arc::new(Semaphore::new(MAX_WEBSOCKET_CONNECTIONS));
 
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, addr)) => {
+                        let Ok(permit) = connections.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let state = state.clone();
                         let handler = handler.clone();
                         let our_id = our_id.clone();
                         let replay_guard = replay_guard.clone();
                         let shutdown_rx = shutdown_tx.subscribe();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = handle_ws_connection(
                                 stream,
                                 addr,
@@ -749,7 +766,16 @@ async fn handle_ws_connection(
     let negotiation = DeviceProtocolNegotiation {
         ready: state.read().device_routing_ready,
     };
-    let ws = accept_hdr_async(stream, negotiation).await?;
+    let config = WebSocketConfig {
+        max_message_size: Some(MAX_SIGNALING_BYTES),
+        max_frame_size: Some(MAX_SIGNALING_BYTES),
+        ..WebSocketConfig::default()
+    };
+    let ws = tokio::time::timeout(
+        WEBSOCKET_UPGRADE_TIMEOUT,
+        accept_hdr_async_with_config(stream, negotiation, Some(config)),
+    )
+    .await??;
     let (mut ws_tx, mut ws_rx) = ws.split();
 
     let (tx, mut rx) = peer_channel();
@@ -787,6 +813,8 @@ async fn handle_ws_connection(
 
     let mut peer_id: Option<String> = None;
     let mut peer_device: Option<DeviceId> = None;
+    let authenticate_by = tokio::time::sleep(WEBSOCKET_AUTH_TIMEOUT);
+    tokio::pin!(authenticate_by);
 
     // Per-connection rate limiter: max 60 signaling messages per 10 seconds.
     const RATE_MAX: u32 = 60;
@@ -813,6 +841,7 @@ async fn handle_ws_connection(
         let msg = tokio::select! {
             biased;
             _ = &mut write_task => break,
+            _ = &mut authenticate_by, if peer_id.is_none() => break,
             msg = ws_rx.next() => match msg {
                 Some(msg) => msg,
                 None => break,
@@ -824,16 +853,6 @@ async fn handle_ws_connection(
             Ok(_) => continue,
             Err(_) => break,
         };
-
-        // Enforce 256 KiB per-message size cap before any allocation/parsing.
-        if msg.len() > 262_144 {
-            warn!(
-                "Oversized signaling message from {} ({} bytes) — dropping",
-                addr,
-                msg.len()
-            );
-            continue;
-        }
 
         // Quick parse to extract message type before rate-limit decision.
         // Signature verification (expensive) happens below after the rate check.
@@ -865,22 +884,11 @@ async fn handle_ws_connection(
 
         // Verify Ed25519 signature + basic timestamp freshness (P0 replay protection).
         if !parsed.verify() || !parsed.is_fresh(300.0) {
-            let canonical = parsed.canonical_bytes();
-            let canonical_hex = {
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(&canonical);
-                hex::encode(hasher.finalize())
-            };
             warn!(
-                "Invalid signature from {} — type={:?} sender_len={} sig={} canonical_len={} canonical_sha256={} raw_json={}",
+                "Rejected signaling from {}: invalid signature or freshness (type={:?}, {} bytes)",
                 addr,
                 parsed.msg_type,
-                parsed.sender.len(),
-                parsed.signature.as_deref().unwrap_or("NONE"),
-                canonical.len(),
-                canonical_hex,
-                &msg[..msg.len().min(500)],
+                msg.len(),
             );
             continue;
         }
@@ -951,7 +959,7 @@ async fn handle_ws_connection(
                 warn!(
                     "Replayed or unsigned {:?} from {} — dropping",
                     parsed.msg_type,
-                    &parsed.sender[..12.min(parsed.sender.len())],
+                    short_id(&parsed.sender),
                 );
                 continue;
             }
@@ -991,7 +999,7 @@ async fn handle_ws_connection(
                 old.overflow.notify_one();
                 debug!(
                     "Peer {} reconnected from {} — replacing previous socket",
-                    &parsed.sender[..12.min(parsed.sender.len())],
+                    short_id(&parsed.sender),
                     addr,
                 );
             }
@@ -999,7 +1007,7 @@ async fn handle_ws_connection(
             handler.on_peer_connected(&parsed.sender);
             debug!(
                 "Peer connected via WS: {} from {}",
-                &parsed.sender[..12.min(parsed.sender.len())],
+                short_id(&parsed.sender),
                 addr
             );
         }
@@ -1015,13 +1023,13 @@ async fn handle_ws_connection(
                         debug!(
                             "Relayed {:?} from {} → {}",
                             parsed.msg_type,
-                            &parsed.sender[..12.min(parsed.sender.len())],
-                            &target[..12.min(target.len())],
+                            short_id(&parsed.sender),
+                            short_id(target),
                         );
                     } else {
                         warn!(
                             "Relay target {} is closed or backed up past {} bytes — dropping {:?}",
-                            &target[..12.min(target.len())],
+                            short_id(target),
                             PEER_QUEUE_MAX_BYTES,
                             parsed.msg_type,
                         );
@@ -1029,9 +1037,9 @@ async fn handle_ws_connection(
                 } else {
                     debug!(
                         "Relay target {} not connected — dropping {:?} from {}",
-                        &target[..12.min(target.len())],
+                        short_id(target),
                         parsed.msg_type,
-                        &parsed.sender[..12.min(parsed.sender.len())],
+                        short_id(&parsed.sender),
                     );
                 }
                 // Also deliver to handler for bookkeeping (e.g. endpoint_update store)
