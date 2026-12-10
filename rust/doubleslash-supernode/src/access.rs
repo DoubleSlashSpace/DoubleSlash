@@ -21,13 +21,29 @@ pub struct GrantStore {
     /// `None` in tests and for controllers built without a data directory,
     /// which keeps the store in-memory exactly as before.
     path: Option<PathBuf>,
+    /// When set, only grants stamped with this policy are loaded. A code
+    /// change uses a new policy, so peers who passed the previous code are
+    /// not granted again. Open, TOS, and ad gates leave this unset: their
+    /// file name is the gate.
+    policy: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct GrantsFile {
     version: u32,
     updated_at: f64,
+    /// Code-gate policy that issued `granted`. Empty for the other gates.
+    /// The code itself is never written here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    policy: String,
     granted: Vec<String>,
+}
+
+/// Policy id for a code gate. The hash is what grants and cluster messages
+/// carry; the code stays in the node configuration.
+pub fn code_grant_policy(code: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("code:{}", hex::encode(Sha256::digest(code.as_bytes())))
 }
 
 impl GrantStore {
@@ -36,14 +52,23 @@ impl GrantStore {
         Self {
             granted: parking_lot::RwLock::new(HashSet::new()),
             path: None,
+            policy: None,
         }
     }
 
     /// Backed by `path`, loading any previously persisted grants.
     pub fn new(path: &Path) -> Self {
+        Self::with_policy(path, None)
+    }
+
+    /// Like [`Self::new`], but grants are honored only when the file was
+    /// written under `policy`. A missing or different policy loads nothing
+    /// and the file is rewritten empty under `policy`.
+    pub fn with_policy(path: &Path, policy: Option<String>) -> Self {
         let store = Self {
             granted: parking_lot::RwLock::new(HashSet::new()),
             path: Some(path.to_path_buf()),
+            policy,
         };
         store.load();
         store
@@ -72,6 +97,20 @@ impl GrantStore {
             );
             return;
         };
+        if let Some(expected) = &self.policy {
+            if file.policy != *expected {
+                // A grant with no policy, or one issued under another code,
+                // is not evidence this code was accepted. Leave the previous
+                // peers out and replace the file so a later start cannot
+                // treat that list as current.
+                warn!(
+                    "[access] {} was not issued under the current code policy; previous grants were not loaded",
+                    path.display()
+                );
+                self.write_locked(&HashSet::new());
+                return;
+            }
+        }
         let mut granted = self.granted.write();
         for peer in file.granted {
             granted.insert(peer);
@@ -93,6 +132,7 @@ impl GrantStore {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(0.0),
+            policy: self.policy.clone().unwrap_or_default(),
             granted: granted.iter().cloned().collect(),
         };
         match serde_json::to_vec_pretty(&file) {
@@ -160,6 +200,23 @@ pub trait AccessController: Send + Sync {
 
     /// Display name for stats.
     fn mode_name(&self) -> &str;
+
+    /// Gate policy that issued grants recorded here. Open, TOS, and ad use
+    /// the mode name. The code gate uses [`code_grant_policy`] so a code
+    /// change is a different policy.
+    fn grant_policy(&self) -> &str {
+        self.mode_name()
+    }
+
+    /// Whether a cluster peer's grant was issued under this gate's policy.
+    ///
+    /// An empty policy is an older peer that did not name a gate. Open, TOS,
+    /// and ad still accept that, because those gates have no separate secret.
+    /// The code gate does not: an unscoped grant is how a previous code
+    /// stayed valid after the code changed.
+    fn accepts_replicated_policy(&self, policy: &str) -> bool {
+        policy.is_empty() || policy == self.grant_policy()
+    }
 }
 
 /// Open mode: the controller only tracks **guest** TOS accepts. Direct-invite
@@ -292,6 +349,9 @@ impl AccessController for AdGateAccessController {
 /// Requires entering an access code via web portal.
 pub struct CodeGateAccessController {
     code: String,
+    /// [`code_grant_policy`] of `code`. Stored so [`AccessController::grant_policy`]
+    /// can return it without hashing on every check.
+    policy: String,
     granted: GrantStore,
 }
 
@@ -299,17 +359,21 @@ impl CodeGateAccessController {
     /// In-memory only (tests); production goes through [`Self::with_store`].
     #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests only"))]
     pub fn new(code: String) -> Self {
+        let policy = code_grant_policy(&code);
         Self {
             code,
+            policy,
             granted: GrantStore::ephemeral(),
         }
     }
 
-    /// Persist grants to `path` and load any already recorded there.
+    /// Persist grants to `path` and load those issued under this code.
     pub fn with_store(code: String, path: &Path) -> Self {
+        let policy = code_grant_policy(&code);
         Self {
             code,
-            granted: GrantStore::new(path),
+            policy: policy.clone(),
+            granted: GrantStore::with_policy(path, Some(policy)),
         }
     }
 
@@ -338,13 +402,22 @@ impl AccessController for CodeGateAccessController {
     fn mode_name(&self) -> &str {
         "code"
     }
+
+    fn grant_policy(&self) -> &str {
+        &self.policy
+    }
+
+    fn accepts_replicated_policy(&self, policy: &str) -> bool {
+        policy == self.policy
+    }
 }
 
 /// Create the appropriate access controller from config, persisting grants
 /// under `data_dir` so they survive a restart.
 ///
 /// Each mode keeps its own file: switching modes must not silently carry a
-/// grant earned under different terms.
+/// grant earned under different terms. The code file is also stamped with
+/// [`code_grant_policy`]; a different code does not load the previous grants.
 pub fn create_access_controller(
     mode: AccessMode,
     code: &str,
@@ -632,6 +705,62 @@ mod tests {
         let ac = create_access_controller(AccessMode::Code, "mycode", &dir);
         assert!(!ac.check_access("anyone"));
         assert_eq!(ac.mode_name(), "code");
+    }
+
+    #[test]
+    fn code_grants_reload_only_for_the_code_that_issued_them() {
+        let dir = fresh_dir("code-policy");
+        let path = dir.join("access_grants_code.json");
+        {
+            let ac = CodeGateAccessController::with_store("correct horse".into(), &path);
+            ac.on_peer_granted("guest-1");
+            assert!(ac.check_access("guest-1"));
+        }
+        let same = CodeGateAccessController::with_store("correct horse".into(), &path);
+        assert!(same.check_access("guest-1"));
+        let changed = CodeGateAccessController::with_store("different horse".into(), &path);
+        assert!(!changed.check_access("guest-1"));
+        // The replacement file is the new policy and does not keep the old peer.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("correct horse"));
+        assert!(!raw.contains("guest-1"));
+        assert!(raw.contains(&code_grant_policy("different horse")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unscoped_code_grant_file_is_not_honored() {
+        // Grants written before the policy stamp name a mode, not a code.
+        // Loading them under the current code would keep access the operator
+        // meant to revoke.
+        let dir = fresh_dir("code-unscoped");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("access_grants_code.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"updated_at":1.0,"granted":["guest-1"]}"#,
+        )
+        .unwrap();
+        let ac = CodeGateAccessController::with_store("current".into(), &path);
+        assert!(!ac.check_access("guest-1"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("guest-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replicated_code_grant_must_name_this_code() {
+        let current = CodeGateAccessController::new("current".into());
+        let other = code_grant_policy("other");
+        assert!(current.accepts_replicated_policy(current.grant_policy()));
+        assert!(!current.accepts_replicated_policy(&other));
+        assert!(!current.accepts_replicated_policy(""));
+        assert!(!current.accepts_replicated_policy("open"));
+
+        let open = OpenAccessController::new();
+        assert!(open.accepts_replicated_policy(""));
+        assert!(open.accepts_replicated_policy("open"));
+        assert!(!open.accepts_replicated_policy(current.grant_policy()));
     }
 
     #[test]

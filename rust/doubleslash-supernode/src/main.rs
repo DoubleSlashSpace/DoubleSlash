@@ -51,8 +51,13 @@ use doubleslash_features::{NativeModuleLoader, TrustedKeyStore};
 const APP_VERSION: &str = env!("DOUBLESLASH_VERSION");
 /// Ticket renewal check interval.
 const RENEWAL_CHECK_INTERVAL_S: u64 = 60;
-/// Endpoint mailbox TTL (24 h).
-const ENDPOINT_MAX_AGE_S: f64 = 86400.0;
+/// How long a stored endpoint update can still be replayed.
+///
+/// This is the client's `ConnectionManager::MAX_MESSAGE_AGE_SECS` and the
+/// supernode signaling path's `is_fresh(300.0)`.
+const ENDPOINT_FRESHNESS_S: f64 = 300.0;
+/// Maximum age of a last-known endpoint used as an unverified dialing hint.
+const ENDPOINT_HINT_MAX_AGE_S: f64 = 24.0 * 60.0 * 60.0;
 /// Longest HELLO challenge we sign back. A client sends 43 characters (32
 /// random bytes, base64url); this only stops a peer making us sign a large
 /// payload.
@@ -213,8 +218,8 @@ struct SupernodeState {
     start_time: Instant,
     /// peer_id → ticket expiry timestamp
     ticket_expiry: RwLock<HashMap<String, f64>>,
-    /// peer_id → raw ENDPOINT_UPDATE message
-    endpoint_mailbox: RwLock<HashMap<String, String>>,
+    /// peer_id → signed endpoint update, with the time that raw was stored.
+    endpoint_mailbox: RwLock<HashMap<String, StoredEndpoint>>,
     /// False when `supernode_endpoints.json` exists but could not be read.
     /// Saves must not replace it; a rolled-back binary may still understand it.
     endpoint_mailbox_persist: bool,
@@ -910,7 +915,13 @@ impl SupernodeState {
         // the siblings, otherwise the peer stays portal-only wherever their
         // room media session happens to land.
         let access_granted = self.access_controller.check_access(identity_pub);
-        link.replicate_peer_auth(identity_pub, &handle, direct_invite, access_granted);
+        link.replicate_peer_auth(
+            identity_pub,
+            &handle,
+            direct_invite,
+            access_granted,
+            self.access_controller.grant_policy(),
+        );
     }
 
     /// Apply a client-authorization grant replicated from another member: trust
@@ -927,13 +938,20 @@ impl SupernodeState {
         handle: &str,
         direct_invite: bool,
         access_granted: bool,
+        access_policy: &str,
     ) {
         let identity_pub = crate::crypto::normalize_public_id(identity_pub);
-        // A sibling has already put this peer through the gate. Record it here
-        // before the relay decision below so they are admitted as a full peer
-        // rather than a portal-only guest. Never the reverse: absence of a
-        // grant elsewhere is not evidence of revocation here.
-        if access_granted && !self.access_controller.check_access(&identity_pub) {
+        // A sibling has already put this peer through the same gate. Record
+        // it here before the relay decision below so they are admitted as a
+        // full peer rather than a portal-only guest. Absence of a grant
+        // elsewhere is not evidence of revocation here. A grant from another
+        // gate, or from another access code, is not a grant on this node.
+        if access_granted
+            && self
+                .access_controller
+                .accepts_replicated_policy(access_policy)
+            && !self.access_controller.check_access(&identity_pub)
+        {
             self.access_controller.on_peer_granted(&identity_pub);
             info!(
                 "Applied replicated access grant for {}",
@@ -1499,30 +1517,21 @@ impl SupernodeState {
 
     /// Resolve the best known endpoint for a peer (for hole punching).
     /// Priority: 1. NAT-mapped addr from relay QUIC conn, 2. endpoint mailbox.
-    fn resolve_punch_endpoint(&self, peer_id: &str) -> Option<String> {
+    fn resolve_punch_endpoint(&self, peer_id: &str, recipient: &str) -> Option<(String, bool)> {
         // 1. Observed relay connection address
         if let Some(ref relay) = self.relay {
             if let Some(addr) = relay.get_peer_remote_addr(peer_id) {
-                return Some(format!("{}:{}", addr.ip(), addr.port()));
+                return Some((addr.to_string(), true));
             }
         }
-        // 2. Endpoint mailbox — parse the raw JSON to extract listener
-        if let Some(raw) = self.endpoint_mailbox.read().get(peer_id) {
-            if let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) {
-                if let Some(listener) = msg
-                    .get("payload")
-                    .and_then(|p| p.get("listener"))
-                    .and_then(|v| v.as_str())
-                {
-                    // listener is typically ws://ip:port — extract host:port
-                    if let Some(stripped) = listener.strip_prefix("ws://") {
-                        return Some(stripped.to_string());
-                    }
-                    return Some(listener.to_string());
-                }
-            }
+        let peer_id = sfu::normalize_peer_id(peer_id);
+        if !self.peer_store.read().is_trusted(&peer_id) {
+            return None;
         }
-        None
+        let entry = self.endpoint_mailbox.read().get(&peer_id)?.clone();
+        entry
+            .punch_hint(&peer_id, recipient, unix_now())
+            .map(|hint| (hint, false))
     }
 
     /// Attempt relay-coordinated hole punch for a newly-joined room member
@@ -1530,16 +1539,6 @@ impl SupernodeState {
     fn try_relay_punch_for_room(&self, new_peer: &str, room_id: &str) {
         let Some(ref relay) = self.relay else { return };
         let room_peers = relay.get_room_peers(room_id);
-        let new_ep = match self.resolve_punch_endpoint(new_peer) {
-            Some(ep) => ep,
-            None => {
-                debug!(
-                    "[relay-punch] No endpoint for new peer {} — skipping",
-                    &new_peer[..12.min(new_peer.len())]
-                );
-                return;
-            }
-        };
 
         // The relay keys room membership by the un-padded base64url id, while
         // `new_peer` arrives as the padded `public_id` spelling off the
@@ -1556,7 +1555,10 @@ impl SupernodeState {
             if other_norm == new_norm {
                 continue;
             }
-            let other_ep = match self.resolve_punch_endpoint(other_peer) {
+            let Some(new_ep) = self.resolve_punch_endpoint(new_peer, &other_norm) else {
+                continue;
+            };
+            let other_ep = match self.resolve_punch_endpoint(other_peer, &new_norm) {
                 Some(ep) => ep,
                 None => {
                     debug!(
@@ -1566,7 +1568,13 @@ impl SupernodeState {
                     continue;
                 }
             };
-            self.send_punch_ready(&new_norm, &other_norm, &new_ep, &other_ep, false);
+            self.send_punch_ready(
+                &new_norm,
+                &other_norm,
+                (&new_ep.0, new_ep.1),
+                (&other_ep.0, other_ep.1),
+                false,
+            );
         }
     }
 
@@ -1582,7 +1590,14 @@ impl SupernodeState {
     /// not do). Sending both as the same directive invites a client to commit
     /// to a direct path that was never established; an unverified pairing is a
     /// candidate to probe, not a transport to adopt.
-    fn send_punch_ready(&self, peer_a: &str, peer_b: &str, ep_a: &str, ep_b: &str, verified: bool) {
+    fn send_punch_ready(
+        &self,
+        peer_a: &str,
+        peer_b: &str,
+        ep_a: (&str, bool),
+        ep_b: (&str, bool),
+        verified: bool,
+    ) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1594,8 +1609,8 @@ impl SupernodeState {
             MessageType::PunchReady,
             json!({
                 "peer_id": peer_b,
-                "peer_endpoint": ep_b,
-                "your_endpoint": ep_a,
+                "peer_endpoint": ep_b.0,
+                "your_endpoint": ep_a.1.then_some(ep_a.0),
                 "punch_at": punch_at,
                 "verified": verified,
             }),
@@ -1605,8 +1620,8 @@ impl SupernodeState {
             MessageType::PunchReady,
             json!({
                 "peer_id": peer_a,
-                "peer_endpoint": ep_a,
-                "your_endpoint": ep_b,
+                "peer_endpoint": ep_a.0,
+                "your_endpoint": ep_b.1.then_some(ep_b.0),
                 "punch_at": punch_at,
                 "verified": verified,
             }),
@@ -1717,7 +1732,7 @@ impl SupernodeState {
             punches.remove(&pair_key);
             drop(punches);
 
-            self.send_punch_ready(&pair_key.0, &pair_key.1, &ep_a, &ep_b, true);
+            self.send_punch_ready(&pair_key.0, &pair_key.1, (&ep_a, true), (&ep_b, true), true);
         } else {
             // Clean up stale entries (>30s old)
             let stale_keys: Vec<(String, String)> = punches
@@ -1744,23 +1759,55 @@ impl SupernodeState {
     }
 
     /// Replay stored endpoint updates to a reconnecting peer.
+    ///
+    /// Only a message the client will still accept is sent. The original
+    /// signature is older than [`ENDPOINT_FRESHNESS_S`] once that window
+    /// passes, and the client drops it in `verify_inbound_signature`.
     fn replay_endpoint_updates(&self, target: &str) {
+        let now = unix_now();
         let mailbox = self.endpoint_mailbox.read();
         let peer_store = self.peer_store.read();
-        for (sender_id, raw) in mailbox.iter() {
-            if sender_id != target && peer_store.is_trusted(sender_id) {
-                self.signaling.send_to_peer(target, raw);
+        for (sender_id, entry) in mailbox.iter() {
+            if sender_id != target
+                && peer_store.is_trusted(sender_id)
+                && endpoint_replayable(&entry.raw, entry.stored_at, now)
+                && SignalingMessage::from_json(&entry.raw)
+                    .is_ok_and(|msg| endpoint_visible_to(&msg, target))
+            {
+                self.signaling.send_to_peer(target, &entry.raw);
             }
         }
     }
 
-    /// Load endpoint mailbox from disk (filtering entries older than 24h).
+    /// Drop expired endpoint hints, and rewrite the file
+    /// when one was removed. A save keeps each surviving entry's original
+    /// `stored_at`.
+    fn prune_endpoint_mailbox(&self) {
+        let now = unix_now();
+        let mut mailbox = self.endpoint_mailbox.write();
+        let before = mailbox.len();
+        mailbox.retain(|_, entry| endpoint_recoverable(&entry.raw, entry.stored_at, now));
+        if mailbox.len() == before || !self.endpoint_mailbox_persist {
+            return;
+        }
+        write_endpoint_mailbox(
+            &self.config.data_dir.join("supernode_endpoints.json"),
+            &mailbox,
+        );
+    }
+
+    /// Load endpoint mailbox from disk.
     /// Expects a JSON array of `{peer_id, raw, stored_at}`.
+    ///
+    /// Keep last-known endpoints through the hint lifetime. Raw replay has
+    /// the shorter live signaling freshness window.
     ///
     /// The bool is whether a later save may replace the file. A missing file
     /// may be created. An existing file that cannot be read stays where it
     /// is, so a deploy of a build that cannot parse it can still roll back.
-    fn load_endpoint_mailbox(data_dir: &std::path::Path) -> (HashMap<String, String>, bool) {
+    fn load_endpoint_mailbox(
+        data_dir: &std::path::Path,
+    ) -> (HashMap<String, StoredEndpoint>, bool) {
         let path = data_dir.join("supernode_endpoints.json");
         let mut result = HashMap::new();
         let data = match std::fs::read_to_string(&path) {
@@ -1802,10 +1849,16 @@ impl SupernodeState {
             if peer_id.is_empty() || raw.is_empty() {
                 continue;
             }
-            if now - stored_at > ENDPOINT_MAX_AGE_S {
+            if !endpoint_recoverable(raw, stored_at, now) {
                 continue;
             }
-            result.insert(peer_id.to_string(), raw.to_string());
+            result.insert(
+                sfu::normalize_peer_id(peer_id),
+                StoredEndpoint {
+                    raw: raw.to_string(),
+                    stored_at,
+                },
+            );
         }
 
         info!("Loaded {} endpoint mailbox entries", result.len());
@@ -4027,6 +4080,7 @@ async fn main() -> anyhow::Result<()> {
                         &g.handle,
                         g.direct_invite,
                         g.access_granted,
+                        &g.access_policy,
                     );
                 }
             })
@@ -4112,6 +4166,7 @@ async fn main() -> anyhow::Result<()> {
                         handle: p.handle.clone(),
                         direct_invite: is_direct_invite_transcript(&p.transcript_hash),
                         access_granted: state.access_controller.check_access(&p.identity_pub),
+                        access_policy: state.access_controller.grant_policy().to_string(),
                     })
                     .collect()
             })
@@ -4421,6 +4476,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// Check and renew expiring relay tickets.
 fn check_ticket_renewals(state: &SupernodeState) {
+    state.prune_endpoint_mailbox();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -4450,19 +4506,89 @@ fn check_ticket_renewals(state: &SupernodeState) {
     }
 }
 
-/// Write `mailbox` over `path` without truncating the live file first.
-fn write_endpoint_mailbox(path: &std::path::Path, mailbox: &HashMap<String, String>) {
-    let now = SystemTime::now()
+/// One signed endpoint update and the time it was first stored.
+///
+/// `stored_at` is not refreshed when another peer is saved. Replacing this
+/// peer's `raw` records a new time.
+#[derive(Clone)]
+struct StoredEndpoint {
+    raw: String,
+    stored_at: f64,
+}
+
+impl StoredEndpoint {
+    fn punch_hint(&self, peer: &str, recipient: &str, now: f64) -> Option<String> {
+        if !endpoint_recoverable(&self.raw, self.stored_at, now) {
+            return None;
+        }
+        let msg = SignalingMessage::from_json(&self.raw).ok()?;
+        if msg.msg_type != MessageType::EndpointUpdate
+            || sfu::normalize_peer_id(&msg.sender) != peer
+            || !endpoint_visible_to(&msg, recipient)
+            || msg.target_device.is_some()
+            || !msg.verify()
+        {
+            return None;
+        }
+        let listener = msg.payload.get("listener")?.as_str()?;
+        Some(
+            listener
+                .strip_prefix("ws://")
+                .unwrap_or(listener)
+                .to_owned(),
+        )
+    }
+}
+
+fn endpoint_visible_to(msg: &SignalingMessage, recipient: &str) -> bool {
+    msg.target
+        .as_deref()
+        .is_none_or(|target| target.trim_end_matches('=') == recipient.trim_end_matches('='))
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Signed `timestamp` inside an endpoint update, when the raw JSON has one.
+fn endpoint_signed_at(raw: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| value.get("timestamp").and_then(serde_json::Value::as_f64))
+}
+
+/// Keep hints for a day from both the signed date and receipt date.
+fn endpoint_recoverable(raw: &str, stored_at: f64, now: f64) -> bool {
+    endpoint_within_age(raw, stored_at, now, ENDPOINT_HINT_MAX_AGE_S)
+}
+
+fn endpoint_replayable(raw: &str, stored_at: f64, now: f64) -> bool {
+    endpoint_within_age(raw, stored_at, now, ENDPOINT_FRESHNESS_S)
+}
+
+fn endpoint_within_age(raw: &str, stored_at: f64, now: f64, max_age: f64) -> bool {
+    let Some(signed_at) = endpoint_signed_at(raw) else {
+        return false;
+    };
+    let allowed_age = -ENDPOINT_FRESHNESS_S..=max_age;
+    allowed_age.contains(&(now - signed_at)) && allowed_age.contains(&(now - stored_at))
+}
+
+/// Write `mailbox` over `path` without truncating the live file first.
+///
+/// Each entry keeps the `stored_at` it was stored with. A save for one peer
+/// does not make the others look new.
+fn write_endpoint_mailbox(path: &std::path::Path, mailbox: &HashMap<String, StoredEndpoint>) {
     let entries: Vec<serde_json::Value> = mailbox
         .iter()
-        .map(|(peer_id, raw)| {
+        .map(|(peer_id, entry)| {
             json!({
                 "peer_id": peer_id,
-                "raw": raw,
-                "stored_at": now,
+                "raw": entry.raw,
+                "stored_at": entry.stored_at,
             })
         })
         .collect();
@@ -4478,14 +4604,35 @@ fn write_endpoint_mailbox(path: &std::path::Path, mailbox: &HashMap<String, Stri
 
 /// Remember one endpoint and persist the whole mailbox before releasing `slot`.
 fn remember_endpoint(
-    slot: &RwLock<HashMap<String, String>>,
+    slot: &RwLock<HashMap<String, StoredEndpoint>>,
     persist: bool,
     path: &std::path::Path,
     peer: &str,
     raw: &str,
 ) {
+    let now = unix_now();
+    let Some(signed_at) = endpoint_signed_at(raw) else {
+        return;
+    };
+    if (now - signed_at).abs() > ENDPOINT_FRESHNESS_S {
+        return;
+    }
+    let peer = sfu::normalize_peer_id(peer);
     let mut mailbox = slot.write();
-    mailbox.insert(peer.to_string(), raw.to_string());
+    if mailbox
+        .get(&peer)
+        .is_some_and(|entry| endpoint_signed_at(&entry.raw).is_some_and(|old| old >= signed_at))
+    {
+        return;
+    }
+    mailbox.insert(
+        peer,
+        StoredEndpoint {
+            raw: raw.to_owned(),
+            stored_at: now,
+        },
+    );
+    mailbox.retain(|_, entry| endpoint_recoverable(&entry.raw, entry.stored_at, now));
     if persist {
         write_endpoint_mailbox(path, &mailbox);
     }
@@ -4814,6 +4961,11 @@ mod deployment_persist_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fresh_endpoint(n: u32) -> String {
+        let now = unix_now();
+        format!(r#"{{"n":{n},"timestamp":{now}}}"#)
+    }
+
     #[test]
     fn overlapping_endpoint_updates_all_survive_a_restart() {
         let dir = tempdir("mailbox");
@@ -4823,23 +4975,136 @@ mod deployment_persist_tests {
             for n in 0..32 {
                 let slot = &slot;
                 let path = &path;
+                let raw = fresh_endpoint(n);
                 scope.spawn(move || {
-                    remember_endpoint(
-                        slot,
-                        true,
-                        path,
-                        &format!("peer-{n}"),
-                        &format!("{{\"n\":{n}}}"),
-                    );
+                    remember_endpoint(slot, true, path, &format!("peer-{n}"), &raw);
                 });
             }
         });
         let (loaded, persist) = SupernodeState::load_endpoint_mailbox(&dir);
         assert!(persist);
         for n in 0..32 {
-            let raw = format!("{{\"n\":{n}}}");
-            assert_eq!(loaded.get(&format!("peer-{n}")), Some(&raw));
+            let entry = loaded.get(&format!("peer-{n}")).expect("peer missing");
+            assert!(entry.raw.contains(&format!(r#""n":{n}"#)));
+            assert!(endpoint_recoverable(
+                &entry.raw,
+                entry.stored_at,
+                unix_now()
+            ));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_later_save_keeps_each_entrys_original_age() {
+        let dir = tempdir("mailbox-age");
+        let path = dir.join("supernode_endpoints.json");
+        let stored_at = (unix_now() as u64) as f64 - 30.0;
+        let first = format!(r#"{{"n":1,"timestamp":{stored_at}}}"#);
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!([{
+                "peer_id": "peer-a",
+                "raw": first,
+                "stored_at": stored_at,
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (loaded, persist) = SupernodeState::load_endpoint_mailbox(&dir);
+        assert!(persist);
+        assert_eq!(
+            loaded.get("peer-a").map(|entry| entry.stored_at),
+            Some(stored_at)
+        );
+        let slot = RwLock::new(loaded);
+        remember_endpoint(&slot, true, &path, "peer-b", &fresh_endpoint(2));
+        let (again, _) = SupernodeState::load_endpoint_mailbox(&dir);
+        assert_eq!(
+            again.get("peer-a").map(|entry| entry.stored_at),
+            Some(stored_at)
+        );
+        assert!(again.contains_key("peer-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_endpoint_is_not_recovered() {
+        let dir = tempdir("mailbox-stale");
+        let path = dir.join("supernode_endpoints.json");
+        let now = unix_now();
+        let stale_at = now - ENDPOINT_HINT_MAX_AGE_S - 5.0;
+        let fresh_at = now - 10.0;
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!([
+                {
+                    "peer_id": "stale-signature",
+                    "raw": format!(r#"{{"timestamp":{stale_at}}}"#),
+                    "stored_at": now,
+                },
+                {
+                    "peer_id": "stale-record",
+                    "raw": format!(r#"{{"timestamp":{fresh_at}}}"#),
+                    "stored_at": stale_at,
+                },
+                {
+                    "peer_id": "still-fresh",
+                    "raw": format!(r#"{{"timestamp":{fresh_at}}}"#),
+                    "stored_at": fresh_at,
+                },
+                {
+                    "peer_id": "no-timestamp",
+                    "raw": r#"{"n":1}"#,
+                    "stored_at": fresh_at,
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let (loaded, persist) = SupernodeState::load_endpoint_mailbox(&dir);
+        assert!(persist);
+        assert!(!loaded.contains_key("stale-signature"));
+        assert!(!loaded.contains_key("stale-record"));
+        assert!(!loaded.contains_key("no-timestamp"));
+        assert!(loaded.contains_key("still-fresh"));
+        assert!(!endpoint_recoverable(
+            &format!(r#"{{"timestamp":{stale_at}}}"#),
+            now,
+            now
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reloaded_endpoint_can_guide_a_punch_after_live_replay_expires() {
+        let dir = tempdir("mailbox-punch");
+        let identity = Identity::generate();
+        let peer = sfu::normalize_peer_id(&identity.public_id());
+        let now = unix_now();
+        let stored_at = now - ENDPOINT_FRESHNESS_S - 60.0;
+        let mut msg = SignalingMessage::new(
+            MessageType::EndpointUpdate,
+            &peer,
+            json!({"listener": "ws://[2001:db8::1]:4000"}),
+        );
+        msg.timestamp = stored_at;
+        msg.target = Some("recipient".to_owned());
+        let raw = msg.sign(&identity).to_json();
+        let entries = HashMap::from([(peer.clone(), StoredEndpoint { raw, stored_at })]);
+        write_endpoint_mailbox(&dir.join("supernode_endpoints.json"), &entries);
+        let (loaded, _) = SupernodeState::load_endpoint_mailbox(&dir);
+        let entry = &loaded[&peer];
+        assert_eq!(entry.stored_at, stored_at);
+        assert!(!endpoint_replayable(&entry.raw, entry.stored_at, now));
+        assert_eq!(
+            entry.punch_hint(&peer, "recipient", now).as_deref(),
+            Some("[2001:db8::1]:4000")
+        );
+        assert!(entry.punch_hint(&peer, "other", now).is_none());
+        assert!(entry
+            .punch_hint(&peer, "recipient", now + ENDPOINT_HINT_MAX_AGE_S)
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

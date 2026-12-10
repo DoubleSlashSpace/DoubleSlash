@@ -121,7 +121,7 @@ endpoint mailbox, access grants, and operator portal assets. Reinstall is not a 
 | State | Ownership / lifetime |
 |---|---|
 | `identity.json`, `peers.json`, `supernode_endpoints.json` | Node persistent state; preserve across redeploy |
-| `access_grants_open.json`, `access_grants_tos.json`, `access_grants_ad.json`, `access_grants_code.json` | Peers who passed that gate; preserve across redeploy |
+| `access_grants_open.json`, `access_grants_tos.json`, `access_grants_ad.json`, `access_grants_code.json` | Peers who passed that gate; preserve across redeploy. A new access code leaves `access_grants_code.json` grants from the previous code unloaded |
 | `reusable_invite.json` | Node invite, read through the manager |
 | `supernode.toml` | Rendered configuration; runtime applies bind/access/feature/cluster settings |
 | `identity_file` inventory/manifest field | Descriptive only; runtime still loads `identity.json` |

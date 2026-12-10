@@ -99,6 +99,12 @@ pub enum ClusterMsgKind {
         /// whose room audio landed elsewhere was silently refused.
         #[serde(default)]
         access_granted: bool,
+        /// Gate policy that approved `access_granted`: `open`, `tos`, `ad`,
+        /// or `code:` plus the hash of the access code. Empty on peers that
+        /// predate the field. Receivers apply a code grant only when this
+        /// matches their own code.
+        #[serde(default)]
+        access_policy: String,
     },
     /// Full set of client-authorization grants this member currently holds.
     /// Sent on link-up and periodically so cold / restarted members converge
@@ -129,6 +135,10 @@ pub struct PeerAuthDescriptor {
     /// Origin has already admitted this peer through the access gate.
     #[serde(default)]
     pub access_granted: bool,
+    /// Gate policy that approved [`Self::access_granted`]. See
+    /// [`ClusterMsgKind::PeerAuth`].
+    #[serde(default)]
+    pub access_policy: String,
 }
 
 /// One durable room as advertised in a [`ClusterMsgKind::RoomRoster`]. Carries
@@ -246,6 +256,9 @@ pub struct PeerAuthGrant {
     pub direct_invite: bool,
     /// Origin has already admitted this peer through the access gate.
     pub access_granted: bool,
+    /// Gate policy that approved [`Self::access_granted`]. Empty when the
+    /// sender did not name one.
+    pub access_policy: String,
 }
 
 /// Fetches the `room_id`s this node currently has local subscribers for.
@@ -396,6 +409,7 @@ impl ClusterLink {
         handle: &str,
         direct_invite: bool,
         access_granted: bool,
+        access_policy: &str,
     ) {
         let msg = ClusterMsg::signed(
             ClusterMsgKind::PeerAuth {
@@ -403,6 +417,7 @@ impl ClusterLink {
                 handle: handle.to_string(),
                 direct_invite,
                 access_granted,
+                access_policy: access_policy.to_string(),
             },
             &self.identity,
         );
@@ -826,12 +841,14 @@ impl ClusterLink {
                 handle,
                 direct_invite,
                 access_granted,
+                access_policy,
             } => {
                 (self.on_peer_auth)(PeerAuthGrant {
                     identity_pub,
                     handle,
                     direct_invite,
                     access_granted,
+                    access_policy,
                 });
             }
             ClusterMsgKind::PeerAuthRoster { peers } => {
@@ -841,6 +858,7 @@ impl ClusterLink {
                         handle: p.handle,
                         direct_invite: p.direct_invite,
                         access_granted: p.access_granted,
+                        access_policy: p.access_policy,
                     });
                 }
             }
@@ -1515,7 +1533,7 @@ mod tests {
 
         let mut delivered = false;
         for _ in 0..100 {
-            link_a.replicate_peer_auth("client-XYZ", "Alice", true, true);
+            link_a.replicate_peer_auth("client-XYZ", "Alice", true, true, "open");
             if !auths.lock().is_empty() {
                 delivered = true;
                 break;
@@ -1532,6 +1550,7 @@ mod tests {
             // that passed the portal on A stays portal-only on B, and their
             // room audio is refused wherever the session actually lands.
             assert!(got[0].access_granted);
+            assert_eq!(got[0].access_policy, "open");
         }
         link_a.shutdown();
         link_b.shutdown();
@@ -1554,6 +1573,7 @@ mod tests {
                 handle: "Bob".into(),
                 direct_invite: true,
                 access_granted: true,
+                access_policy: "tos".into(),
             }]
         });
 
@@ -1622,10 +1642,29 @@ mod tests {
             assert_eq!(got[0].identity_pub, "client-HISTORIC");
             assert_eq!(got[0].handle, "Bob");
             assert!(got[0].direct_invite);
+            assert!(got[0].access_granted);
+            assert_eq!(got[0].access_policy, "tos");
         }
 
         link_a.shutdown();
         link_b.shutdown();
+    }
+
+    #[test]
+    fn peer_auth_without_a_policy_decodes_as_unscoped() {
+        let raw = r#"{"t":"peer_auth","identity_pub":"abc","handle":"Ada","direct_invite":true,"access_granted":true}"#;
+        let kind: ClusterMsgKind = serde_json::from_str(raw).unwrap();
+        match kind {
+            ClusterMsgKind::PeerAuth {
+                access_granted,
+                access_policy,
+                ..
+            } => {
+                assert!(access_granted);
+                assert!(access_policy.is_empty());
+            }
+            other => panic!("decoded {other:?}"),
+        }
     }
 
     #[test]

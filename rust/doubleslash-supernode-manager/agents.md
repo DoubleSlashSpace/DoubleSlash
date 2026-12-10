@@ -49,7 +49,7 @@ Resolved from `DOUBLESLASH_HOME` (manager sets this per instance). Default layou
 | `identity.json` | Ed25519 node identity (first run) | **Persistent — never clobber** |
 | `peers.json` | Known peers | Persistent |
 | `supernode_endpoints.json` | Endpoint mailbox | Persistent. Install, config-push, and the updater must not remove or replace it |
-| `access_grants_*.json` | Peers who passed the access gate, one file per mode | Persistent. Same rule as the mailbox |
+| `access_grants_*.json` | Peers who passed the access gate, one file per mode. The code file is scoped to a hash of the configured code; a code change leaves the previous grants unloaded | Persistent. Same rule as the mailbox |
 | `reusable_invite.json` | Invite payload | Read by `invite` command. Removed only when a nameless address change would leave it pointing at the old socket |
 | `web/`, `games/<slug>/` | In-app portal assets | The binary seeds a missing built-in file and refreshes one only while it still matches the copy recorded in `.portal-seed.json`. Operator edits and any other file stay across restart and redeploy. Not synced by the manager |
 | `trusted_module_keys.txt` | Plugin signer keys | Not pushed by manager yet |

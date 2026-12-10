@@ -104,7 +104,7 @@ WebSocket signaling candidates are deduplicated and ordered with connected/known
 
 Desktop UPnP can map ports when the router supports it and the setting is enabled. It does not guarantee reachability through carrier NAT or restrictive firewalls. The default direct QUIC listener is UDP `61045`. Clients use one dual-stack IPv6/IPv4 socket when available, with an IPv4 fallback on systems that cannot bind it.
 
-Rooms require a supernode. Direct one-to-one sessions do not, provided the peers can reach each other. Direct calls that fail to connect can fall back after five seconds to a temporary private SFU room on a trusted supernode. Relay tickets renew automatically, and the supernode endpoint mailbox retains reconnection information for 24 hours.
+Rooms require a supernode. Direct one-to-one sessions do not, provided the peers can reach each other. Direct calls that fail to connect can fall back after five seconds to a temporary private SFU room on a trusted supernode. Relay tickets renew automatically. The supernode endpoint mailbox replays a peer's signed endpoint update only while that signature is still inside the client's five-minute freshness window.
 
 ## Running a Supernode
 

@@ -156,8 +156,14 @@ through a trusted connected node. Recovery or call end cancels pending fallback.
 NAT/firewall restrictions can still prevent direct reachability.
 
 Relay attachment uses signed tickets with a one-hour lifetime and ten-minute
-renewal window. A persisted endpoint mailbox retains reconnection addresses for
-24 hours, not messages. Android's `NetworkMonitor` reports `NetworkChanged`:
+renewal window. A persisted endpoint mailbox replays a signed endpoint update
+only while that signature is still inside the client's five-minute freshness
+window, and each entry keeps the time it was first stored. For up to 24 hours,
+the node can use a verified stored update as a last-known address for a room
+member when the relay has no live address for that member. The node sends a
+fresh, unverified punch candidate scoped to the update's recipient. A
+successful QUIC handshake still determines reachability. The mailbox carries
+endpoint metadata. Android's `NetworkMonitor` reports `NetworkChanged`:
 WebSockets redial, QUIC probes through a new endpoint handle on the same socket/port,
 and a 15-second handover window retains room voice and a live relay to that room's
 node. Reconnect replays the join; a relay receiving nothing since the move is
