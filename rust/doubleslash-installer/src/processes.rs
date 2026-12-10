@@ -6,8 +6,12 @@
 //! exited. Closing only the main executable leaves the WebEngine process, and
 //! the mapping, in place.
 
-use anyhow::{bail, Result};
-use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use anyhow::bail;
+use anyhow::Result;
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 /// Plain explanation when an update cannot replace a live install.
 pub fn install_in_use_message(install_dir: &Path) -> String {
@@ -33,11 +37,14 @@ pub fn file_in_use_message(open_file: &str) -> String {
 ///
 /// Compared as text so the answer is the same on every host. `Path` would treat
 /// `\` as an ordinary character on Unix, and a Windows image path would then
-/// fail to match the install folder in CI.
+/// fail to match the install folder in CI. The checks stay compiled for tests
+/// on those hosts; only Windows uses them to find a running client.
+#[cfg(any(windows, test))]
 pub(crate) fn path_is_inside(path: &Path, root: &Path) -> bool {
     path_string_is_inside(&path.to_string_lossy(), &root.to_string_lossy())
 }
 
+#[cfg(any(windows, test))]
 fn path_string_is_inside(path: &str, root: &str) -> bool {
     let path = normalize_os_path(path);
     let root = normalize_os_path(root);
@@ -47,26 +54,31 @@ fn path_string_is_inside(path: &str, root: &str) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
+#[cfg(any(windows, test))]
 fn normalize_os_path(raw: &str) -> String {
     let unified = raw.replace('/', "\\");
     let without_prefix = unified.strip_prefix(r"\\?\").unwrap_or(&unified);
     without_prefix.trim_end_matches('\\').to_ascii_lowercase()
 }
 
+#[cfg(any(windows, test))]
 fn base_name(path: &Path) -> String {
     let norm = normalize_os_path(&path.to_string_lossy());
     norm.rsplit('\\').next().unwrap_or("").to_ascii_lowercase()
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn is_installer_image(path: &Path) -> bool {
     base_name(path).starts_with("doubleslash-installer")
 }
 
+#[cfg(any(windows, test))]
 fn is_named(path: &Path, name: &str) -> bool {
     base_name(path) == name.to_ascii_lowercase()
 }
 
 /// `QtWebEngineProcess.exe` shipped beside this client, not some other Qt app.
+#[cfg(any(windows, test))]
 fn is_our_webengine(path: &Path) -> bool {
     if !is_named(path, "QtWebEngineProcess.exe") {
         return false;
@@ -76,6 +88,7 @@ fn is_our_webengine(path: &Path) -> bool {
         .any(|component| component == "doubleslash" || component.starts_with("doubleslash_"))
 }
 
+#[cfg(any(windows, test))]
 fn is_client_process(path: &Path) -> bool {
     if is_installer_image(path) {
         return false;
@@ -83,6 +96,7 @@ fn is_client_process(path: &Path) -> bool {
     is_named(path, crate::brand::WINDOWS_EXE) || is_our_webengine(path)
 }
 
+#[cfg(windows)]
 fn is_self_process(pid: u32, image: &Path) -> bool {
     if pid == std::process::id() {
         return true;
@@ -92,6 +106,7 @@ fn is_self_process(pid: u32, image: &Path) -> bool {
         .is_some_and(|exe| same_path(image, &exe))
 }
 
+#[cfg(windows)]
 fn same_path(a: &Path, b: &Path) -> bool {
     normalize_os_path(&a.to_string_lossy()) == normalize_os_path(&b.to_string_lossy())
 }
@@ -120,11 +135,6 @@ pub fn release_all_clients() -> Result<()> {
              Close DoubleSlash and run the update again."
             .to_owned()
     })
-}
-
-#[cfg(not(windows))]
-pub fn release_all_clients() -> Result<()> {
-    Ok(())
 }
 
 /// True when a client executable from `dir` is still running.
