@@ -1102,6 +1102,14 @@ impl SupernodeState {
         self.access_controller.check_access(peer_id)
     }
 
+    fn room_access_denial(&self, peer_id: &str) -> Option<&'static str> {
+        room_access_denial(
+            self.access_controller.as_ref(),
+            self.peer_store.read().get_peer(peer_id),
+            peer_id,
+        )
+    }
+
     /// Promote a portal-only guest to full relay access after it passes the
     /// access gate in the in-app portal. `relay_peer_id` is the un-padded id
     /// from the portal QUIC stream; it is re-padded to the canonical
@@ -1304,11 +1312,12 @@ impl SupernodeState {
     /// issuing a ticket closes that gap; the access gate still decides
     /// portal-only vs full relay.
     fn ensure_relay_for_room_guest(&self, peer_pub: &str) {
-        let already_trusted = self.peer_store.read().is_trusted(peer_pub);
-        if !already_trusted {
-            {
-                let mut store = self.peer_store.write();
-                if !store.is_trusted(peer_pub) {
+        let newly_trusted = {
+            let mut store = self.peer_store.write();
+            match store.get_peer(peer_pub) {
+                Some(peer) if peer.blocked || peer.revoked => return,
+                Some(_) => false,
+                None => {
                     let peer_id = crate::crypto::b64url_decode(peer_pub)
                         .map(|b| crate::crypto::derive_peer_id(&b))
                         .unwrap_or_default();
@@ -1337,8 +1346,11 @@ impl SupernodeState {
                         "Trusted room-invite guest {} for portal/relay access",
                         &peer_pub[..12.min(peer_pub.len())]
                     );
+                    true
                 }
             }
+        };
+        if newly_trusted {
             // First admission: full on_peer_trusted path (capability announce,
             // cluster PeerAuth so other members accept failover, ticket).
             self.on_peer_trusted(peer_pub);
@@ -2445,8 +2457,58 @@ struct SupernodeHandler {
     state: Arc<SupernodeState>,
 }
 
+fn room_access_denial(
+    controller: &dyn access::AccessController,
+    peer: Option<&peer_store::PeerRecord>,
+    peer_id: &str,
+) -> Option<&'static str> {
+    if peer.is_some_and(|peer| peer.blocked || peer.revoked) {
+        return Some("not_allowed");
+    }
+    if controller.mode_name() != "open" && (peer.is_none() || !controller.check_access(peer_id)) {
+        return Some("access_required");
+    }
+    None
+}
+
 impl SignalingHandler for SupernodeHandler {
     fn on_message(&self, msg: SignalingMessage, raw: &str) {
+        if matches!(
+            msg.msg_type,
+            MessageType::SfuJoin
+                | MessageType::SfuSubscribe
+                | MessageType::SfuChat
+                | MessageType::SfuAudio
+                | MessageType::SfuVideoState
+                | MessageType::SfuVideoKeyframeRequest
+                | MessageType::SfuVideoSubscribe
+                | MessageType::SfuFileOffer
+                | MessageType::SfuFileRequest
+                | MessageType::SfuFileRevoke
+                | MessageType::SfuFileChunk
+                | MessageType::SfuFileComplete
+                | MessageType::SfuRoomInviteGenerate
+        ) {
+            if let Some(reason) = self.state.room_access_denial(&msg.sender) {
+                let (response, default_room) = match msg.msg_type {
+                    MessageType::SfuJoin => (MessageType::SfuJoinResult, sfu::DEFAULT_ROOM_ID),
+                    MessageType::SfuRoomInviteGenerate => (MessageType::SfuRoomInviteResult, ""),
+                    _ => return,
+                };
+                let room_id = msg
+                    .payload
+                    .get("room_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(default_room);
+                self.state.signaling.send_signed_reply(
+                    &self.state.identity,
+                    &msg,
+                    response,
+                    json!({"room_id": room_id, "accepted": false, "reason": reason}),
+                );
+                return;
+            }
+        }
         match msg.msg_type {
             MessageType::Hello => {
                 // Prove which node this is. A client reaches us at an address
@@ -3691,6 +3753,23 @@ impl SupernodeHandler {
             .get("room_id")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // Invite validation can bootstrap a portal-only peer. Explicit
+        // revocations still take precedence over a carried room credential.
+        if self
+            .state
+            .peer_store
+            .read()
+            .get_peer(&msg.sender)
+            .is_some_and(|peer| peer.blocked || peer.revoked)
+        {
+            self.state.signaling.send_signed_reply(
+                &self.state.identity,
+                msg,
+                MessageType::SfuRoomInviteResult,
+                json!({"room_id": room_id, "accepted": false, "reason": "not_allowed"}),
+            );
+            return;
+        }
         let token = msg
             .payload
             .get("invite_token")
@@ -5126,6 +5205,51 @@ mod deployment_persist_tests {
 #[cfg(test)]
 mod access_invite_tests {
     use super::*;
+
+    #[test]
+    fn gated_room_access_requires_a_grant_and_respects_revocation() {
+        let identity = Identity::generate();
+        let peer_id = identity.public_id();
+        let mut peer: peer_store::PeerRecord = serde_json::from_value(json!({
+            "peer_id": "room-guest",
+            "identity_pub": peer_id,
+            "transcript_hash": ROOM_GUEST_TRANSCRIPT_MARKER,
+        }))
+        .expect("room guest record");
+        let controllers: [Box<dyn access::AccessController>; 3] = [
+            Box::new(access::CodeGateAccessController::new("example".into())),
+            Box::new(access::TOSAccessController::new()),
+            Box::new(access::AdGateAccessController::new()),
+        ];
+        for controller in &controllers {
+            assert_eq!(
+                room_access_denial(controller.as_ref(), Some(&peer), &peer_id),
+                Some("access_required"),
+            );
+            controller.on_peer_granted(&peer_id);
+            assert_eq!(
+                room_access_denial(controller.as_ref(), None, &peer_id),
+                Some("access_required"),
+            );
+            assert_eq!(
+                room_access_denial(controller.as_ref(), Some(&peer), &peer_id),
+                None,
+            );
+        }
+        peer.revoked = true;
+        for controller in &controllers {
+            assert_eq!(
+                room_access_denial(controller.as_ref(), Some(&peer), &peer_id),
+                Some("not_allowed"),
+            );
+        }
+        let open = access::OpenAccessController::new();
+        assert_eq!(room_access_denial(&open, None, &peer_id), None);
+        assert_eq!(
+            room_access_denial(&open, Some(&peer), &peer_id),
+            Some("not_allowed"),
+        );
+    }
 
     #[test]
     fn direct_invite_transcript_detects_handshake_and_markers() {

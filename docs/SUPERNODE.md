@@ -174,6 +174,8 @@ Set `access_mode` in `supernode.toml`, or use `supernode_access_mode` when the m
 
 The manifest takes precedence. Unknown manifest modes and invalid manifest files stop startup. Code-gate credentials still come from `supernode_access_code`; configure that environment variable on the host. Grants for that gate are stored with a hash of the code. Changing the code leaves previous code grants unloaded, including a grant file written before that hash was recorded. Cluster members copy a code grant only when it names that same hash. Open, TOS, and ad grants still replicate from an older member that does not name a policy.
 
+In `code`, `tos`, and `ad` modes, room chat and voice require a portal grant on both WebSocket and QUIC. A valid room invite gives the guest access to the approval portal. After approval, guests can open room chat or join voice.
+
 Listener addresses in `listen_addr` and `ws_listen_addr` preserve both the IP and port, including loopback restrictions. Use numeric IP addresses and bracket IPv6, for example `[::1]:3478`. Invalid addresses stop startup. Without these fields, listeners use `0.0.0.0` and their environment-configured ports.
 
 See `src/access.rs` for the trait and examples.
