@@ -194,13 +194,24 @@ impl PeerStore {
 
     /// Load records from disk.
     ///
-    /// A missing file is an empty store. A file that is present but cannot be
-    /// read, decrypted, or parsed is left unchanged and returned as an error.
-    /// One malformed peer record is skipped; the rest of a readable file loads.
+    /// A missing file is an empty store. So is a path that cannot name a file
+    /// because a parent is itself a file: nothing was stored there. A file
+    /// that is present but cannot be read, decrypted, or parsed is left
+    /// unchanged and returned as an error. One malformed peer record is
+    /// skipped; the rest of a readable file loads.
     pub fn load(&mut self) -> Result<()> {
         let envelope = match std::fs::read(&self.file_path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Linux and macOS report `file/peers.dat` as "not a directory"
+            // when `file` is a file. That is an absent store, not a damaged one.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(self.unreadable(error)),
         };
         let plaintext =
