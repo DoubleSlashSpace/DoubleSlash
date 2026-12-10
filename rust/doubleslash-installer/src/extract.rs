@@ -641,16 +641,31 @@ fn process_alive(pid: u32) -> bool {
             true
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(true)
+        unix_process_exists(pid)
     }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+#[cfg(unix)]
+fn unix_process_exists(pid: u32) -> bool {
+    const ESRCH: i32 = 3;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if unsafe { kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM means the process exists. Only ESRCH means it does not.
+    std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
 }
 
 fn recover_marker_path(dest: &Path) -> PathBuf {
