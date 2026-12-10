@@ -500,7 +500,7 @@ fn run_update_and_relaunch(
     launch_after: bool,
     update_installer: bool,
 ) -> anyhow::Result<()> {
-    let mut st = state::read_state(base_dir)?;
+    let st = state::read_state(base_dir)?;
 
     let nightly = github::resolve_nightly_channel(base_dir);
     let source = if nightly {
@@ -596,33 +596,17 @@ fn run_update_and_relaunch(
             bail!("Nightly install requires releases_manifest.json");
         }
 
-        let ver_dir = state::version_dir(base_dir, &release.version);
-        std::fs::create_dir_all(&ver_dir)?;
-        let extracted = extract::extract_replacing(
+        extract::publish_install(
+            base_dir,
             temp,
-            &ver_dir,
+            &release.version,
+            nightly,
+            Some(archive_sha256),
             |_, _| {},
             |status| {
                 log!("{status}");
             },
         )?;
-        // extract_replacing writes this manifest before it deletes the previous
-        // directory. Writing it again keeps the same map in place before state
-        // is updated.
-        let manifest_path = ver_dir.join("manifest.json");
-        manifest::write_manifest(&ver_dir, &extracted, &manifest_path)?;
-
-        // Remove old versions
-        let old: Vec<_> = st.old_versions().into_iter().cloned().collect();
-        for old_ver in &old {
-            let _ = std::fs::remove_dir_all(&old_ver.path);
-            st.remove_version(&old_ver.version);
-        }
-
-        st.add_version(&release.version, &ver_dir);
-        st.set_channel(nightly);
-        st.archive_sha256 = archive_sha256;
-        state::write_state(base_dir, &st)?;
         state::self_copy(base_dir, nightly)?;
 
         if !no_shortcuts {
@@ -632,7 +616,7 @@ fn run_update_and_relaunch(
 
         if launch_after {
             log!("Updated to v{}. Launching…", release.version);
-            launch_app(&ver_dir)?;
+            launch_app(&state::version_dir(base_dir, &release.version))?;
         } else {
             log!("Updated to v{}.", release.version);
         }
@@ -667,34 +651,19 @@ fn run_silent(
     let ver_dir = state::version_dir(base_dir, &version);
     log!("Installing v{version} to {}", ver_dir.display());
 
-    std::fs::create_dir_all(&ver_dir)?;
-    let extracted = extract::extract_replacing(
+    let nightly = github::resolve_nightly_channel(base_dir);
+    let (_, extracted) = extract::publish_install(
+        base_dir,
         archive,
-        &ver_dir,
+        &version,
+        nightly,
+        None,
         |_, _| {},
         |status| {
             log!("{status}");
         },
     )?;
-    log!("Extracted {} files", extracted.len());
-
-    let manifest_path = ver_dir.join("manifest.json");
-    manifest::write_manifest(&ver_dir, &extracted, &manifest_path)?;
-
-    // Update install state
-    let mut st = state::read_state(base_dir)?;
-
-    // Remove old versions
-    let old: Vec<_> = st.old_versions().into_iter().cloned().collect();
-    for old_ver in &old {
-        let _ = std::fs::remove_dir_all(&old_ver.path);
-        st.remove_version(&old_ver.version);
-    }
-
-    let nightly = github::resolve_nightly_channel(base_dir);
-    st.add_version(&version, &ver_dir);
-    st.set_channel(nightly);
-    state::write_state(base_dir, &st)?;
+    log!("Extracted {} files", extracted);
     state::self_copy(base_dir, nightly)?;
 
     if !cli.no_shortcuts {

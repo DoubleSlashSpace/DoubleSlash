@@ -248,14 +248,15 @@ where
 /// `DoubleSlash.exe` and `QtWebEngineProcess.exe` from that folder have
 /// exited, and the kernel refuses to overwrite a mapped file. The live folder
 /// is renamed aside only after those processes have exited. The previous
-/// directory is recorded first and kept until `manifest.json` is on disk. A
+/// directory is recorded first and kept through manifest and state publication. A
 /// crash between the renames, or after the new files are in place but before
 /// that manifest is written, is put back on the next run.
-pub fn extract_replacing<F, S>(
+fn extract_replacing<F, S>(
     archive: &Path,
     dest_dir: &Path,
     progress_fn: F,
     mut status_fn: S,
+    commit_state: impl FnOnce() -> Result<()>,
 ) -> Result<HashMap<String, String>>
 where
     F: Fn(usize, usize),
@@ -290,13 +291,56 @@ where
             return Err(err);
         }
     };
-    // The new tree can already be launched here. Keep the previous directory
-    // until the manifest Repair reads is actually in that tree.
-    if let Err(err) = seal_replaced_install(dest_dir, &extracted, previous.as_deref()) {
+    status_fn("Publishing installation\u{2026}");
+    if let Err(err) = seal_replaced_install(dest_dir, &extracted, previous.as_deref(), commit_state)
+    {
         let _ = clear_path(&staging);
         return Err(err);
     }
     Ok(extracted)
+}
+
+/// Serialize publication across all versions sharing one current_version.json.
+pub(crate) fn publish_install(
+    base_dir: &Path,
+    archive: &Path,
+    version: &str,
+    nightly: bool,
+    archive_sha256: Option<String>,
+    progress: impl Fn(usize, usize),
+    status: impl FnMut(&str),
+) -> Result<(crate::state::InstallState, usize)> {
+    fs::create_dir_all(base_dir)?;
+    let Some(_publication_lock) = try_lock_file(&base_dir.join("install.lock"))? else {
+        bail!(
+            "Another installer is already updating {}. Wait for it to finish and try again.",
+            base_dir.display()
+        );
+    };
+    let dest = crate::state::version_dir(base_dir, version);
+    let mut state = crate::state::read_state(base_dir)?;
+
+    let old_versions: Vec<_> = state
+        .old_versions()
+        .into_iter()
+        .filter(|old| old.version != version && old.path != dest)
+        .cloned()
+        .collect();
+    for old in &old_versions {
+        state.remove_version(&old.version);
+    }
+    state.add_version(version, &dest);
+    state.set_channel(nightly);
+    if let Some(hash) = archive_sha256 {
+        state.archive_sha256 = hash;
+    }
+    let files = extract_replacing(archive, &dest, progress, status, || {
+        crate::state::write_state(base_dir, &state)
+    })?;
+    for old in &old_versions {
+        let _ = fs::remove_dir_all(&old.path);
+    }
+    Ok((state, files.len()))
 }
 
 /// Text for the installer's error page. A file-in-use failure is explained
@@ -846,49 +890,48 @@ fn commit_staging(
     Ok(Some(previous))
 }
 
-/// Write the repair manifest, then drop the previous directory.
+/// Write the repair manifest and commit install state before dropping the previous directory.
 ///
-/// The manifest is read back before the previous directory is removed. A write
-/// that does not leave a usable manifest puts `previous` back and keeps the
-/// recover marker until that restore succeeds.
+/// The manifest is read back before the previous directory is removed. A manifest
+/// or state commit failure puts `previous` back and keeps the recover marker
+/// until that restore succeeds.
 fn seal_replaced_install(
     dest: &Path,
     files: &HashMap<String, String>,
     previous: Option<&Path>,
+    commit_state: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let manifest_path = dest.join("manifest.json");
-    let write_result = crate::manifest::write_manifest(dest, files, &manifest_path);
-    if write_result.is_ok() && install_manifest_ready(dest) {
+    let commit = || {
+        crate::manifest::write_manifest(dest, files, &manifest_path)?;
+        if !install_manifest_ready(dest) {
+            bail!(
+                "The repair manifest was not written to {}",
+                manifest_path.display()
+            );
+        }
+        commit_state()
+    };
+    let Err(error) = commit() else {
         let _ = clear_recover_marker(dest);
         if let Some(previous) = previous {
             let _ = clear_path(previous);
         }
         return Ok(());
-    }
+    };
     if let Some(previous) = previous {
         if install_is_readable(previous) {
             if let Err(restore_err) = move_previous_into_place(dest, previous) {
-                let failed = match write_result {
-                    Err(err) => err,
-                    Ok(()) => anyhow::anyhow!(
-                        "The repair manifest was not written to {}",
-                        manifest_path.display()
-                    ),
-                };
-                return Err(restore_err).context(failed).context(
-                    "The repair manifest was not written, and the previous install could not be restored",
-                );
+                return Err(restore_err)
+                    .context(error)
+                    .context("Publication failed, and the previous install could not be restored");
             }
             let _ = clear_recover_marker(dest);
         }
+    } else {
+        let _ = clear_path(dest);
     }
-    match write_result {
-        Err(err) => Err(err),
-        Ok(()) => bail!(
-            "The repair manifest was not written to {}",
-            manifest_path.display()
-        ),
-    }
+    Err(error)
 }
 
 /// Record `previous`, then move the live directory there.
@@ -1235,6 +1278,64 @@ fn confirm_repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishing_a_previous_version_respects_the_root_lock_and_keeps_its_bundle() {
+        let work = tempfile::tempdir().expect("isolated installation");
+        let base = work.path().join("install");
+        let dest = crate::state::version_dir(&base, "1.0.0");
+        let mut recorded = crate::state::InstallState::empty();
+        recorded.add_version("1.0.0", &dest);
+        recorded.add_version("2.0.0", &crate::state::version_dir(&base, "2.0.0"));
+        crate::state::write_state(&base, &recorded).expect("initial state");
+
+        let archive = work.path().join("bundle.7z");
+        pack_bundle(&work.path().join("src"), b"installed-client", &archive);
+        let lock = try_lock_file(&base.join("install.lock"))
+            .expect("open root lock")
+            .expect("take root lock");
+        let install = || publish_install(&base, &archive, "1.0.0", false, None, |_, _| {}, |_| {});
+        assert!(install().is_err());
+        assert!(!dest.exists());
+        drop(lock);
+
+        let (state, _) = install().expect("publish the older version");
+        assert_eq!(state.current_path(), Some(dest.as_path()));
+        assert_eq!(read_client_exe(&dest), b"installed-client");
+        let restored = crate::state::read_state(&base).expect("published state");
+        assert_eq!(restored.current_path(), Some(dest.as_path()));
+        assert!(install_manifest_ready(&dest));
+    }
+
+    #[test]
+    fn a_failed_state_commit_keeps_the_previous_nightly_bundle() {
+        let work = tempfile::tempdir().expect("isolated installation");
+        let base = work.path().join("install");
+        let dest = crate::state::version_dir(&base, "nightly");
+        let old = work.path().join("old.7z");
+        let new = work.path().join("new.7z");
+        pack_bundle(&work.path().join("old-src"), b"old-client", &old);
+        pack_bundle(&work.path().join("new-src"), b"new-client", &new);
+        let publish = |archive: &Path, hash: &str| {
+            publish_install(
+                &base,
+                archive,
+                "nightly",
+                true,
+                Some(hash.to_owned()),
+                |_, _| {},
+                |_| {},
+            )
+        };
+        publish(&old, "old-package").expect("initial publication");
+        fs::create_dir(base.join("current_version.json.tmp")).expect("unwritable state temp path");
+
+        assert!(publish(&new, "new-package").is_err());
+        assert_eq!(read_client_exe(&dest), b"old-client");
+        assert!(install_manifest_ready(&dest));
+        let recorded = crate::state::read_state(&base).expect("last committed state");
+        assert_eq!(recorded.archive_sha256, "old-package");
+    }
     use std::collections::HashMap;
     use tempfile::TempDir;
 
@@ -1662,10 +1763,12 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         let dest = root.path().join("doubleslash_nightly");
-        extract_replacing(&old_archive, &dest, |_, _| {}, |_| {}).expect("first install");
+        extract_replacing(&old_archive, &dest, |_, _| {}, |_| {}, || Ok(()))
+            .expect("first install");
         fs::write(dest.join("stale-marker.txt"), b"leftover").unwrap();
 
-        extract_replacing(&new_archive, &dest, |_, _| {}, |_| {}).expect("replace install");
+        extract_replacing(&new_archive, &dest, |_, _| {}, |_| {}, || Ok(()))
+            .expect("replace install");
 
         assert_eq!(read_client_exe(&dest), b"new-client");
         assert!(
@@ -1904,7 +2007,7 @@ mod tests {
             .unwrap();
         write_recover_marker(&dest, &previous).unwrap();
 
-        let err = seal_replaced_install(&dest, &files, Some(&previous)).unwrap_err();
+        let err = seal_replaced_install(&dest, &files, Some(&previous), || Ok(())).unwrap_err();
         assert!(
             format!("{err:#}").to_lowercase().contains("manifest"),
             "{err:#}"
@@ -1959,7 +2062,7 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         let dest = root.path().join("doubleslash_1.0.0");
-        let extracted = extract_replacing(&archive, &dest, |_, _| {}, |_| {}).unwrap();
+        let extracted = extract_replacing(&archive, &dest, |_, _| {}, |_| {}, || Ok(())).unwrap();
         let exe_rel = extracted
             .keys()
             .find(|path| path.ends_with("DoubleSlash.exe"))
@@ -1984,7 +2087,7 @@ mod tests {
 
         let root = TempDir::new().unwrap();
         let dest = root.path().join("doubleslash_1.0.0");
-        let extracted = extract_replacing(&original, &dest, |_, _| {}, |_| {}).unwrap();
+        let extracted = extract_replacing(&original, &dest, |_, _| {}, |_| {}, || Ok(())).unwrap();
         let exe_rel = extracted
             .keys()
             .find(|path| path.ends_with("DoubleSlash.exe"))

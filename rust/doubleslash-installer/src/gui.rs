@@ -1,6 +1,5 @@
 use crate::{extract, github, manifest, release_manifest, shortcuts, state};
 use eframe::egui;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -1276,12 +1275,12 @@ fn run_download_and_install(
         (st.base_dir.clone(), st.no_shortcuts)
     };
 
-    let ver_dir = state::version_dir(&base_dir, &release.version);
-    std::fs::create_dir_all(&ver_dir)?;
-
-    let extracted: HashMap<String, String> = extract::extract_replacing(
+    let (ist, _) = extract::publish_install(
+        &base_dir,
         dest,
-        &ver_dir,
+        &release.version,
+        nightly,
+        Some(archive_sha256),
         |count, total| {
             if let Ok(mut st) = app_state.lock() {
                 st.files_extracted = count;
@@ -1297,35 +1296,6 @@ fn run_download_and_install(
             ctx.request_repaint();
         },
     )?;
-
-    // 6. Write manifest
-    {
-        let mut st = app_state.lock().unwrap();
-        st.progress_text = "Writing manifest\u{2026}".into();
-    }
-    ctx.request_repaint();
-
-    let manifest_path = ver_dir.join("manifest.json");
-    manifest::write_manifest(&ver_dir, &extracted, &manifest_path)?;
-
-    // 7. Update install state — remove old versions
-    {
-        let mut st = app_state.lock().unwrap();
-        st.progress_text = "Cleaning up old versions\u{2026}".into();
-    }
-    ctx.request_repaint();
-
-    let mut ist = state::read_state(&base_dir)?;
-    let old_versions: Vec<_> = ist.old_versions().iter().map(|v| (*v).clone()).collect();
-    for old in &old_versions {
-        let _ = std::fs::remove_dir_all(&old.path);
-        ist.remove_version(&old.version);
-    }
-
-    ist.add_version(&release.version, &ver_dir);
-    ist.set_channel(nightly);
-    ist.archive_sha256 = archive_sha256;
-    state::write_state(&base_dir, &ist)?;
     state::self_copy(&base_dir, nightly)?;
 
     // 8. Shortcuts
@@ -1609,12 +1579,13 @@ fn run_local_install(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> a
     }
     ctx.request_repaint();
 
-    let ver_dir = state::version_dir(&base_dir, &version);
-    std::fs::create_dir_all(&ver_dir)?;
-
-    let extracted: HashMap<String, String> = extract::extract_replacing(
+    let nightly = app_state.lock().unwrap().nightly;
+    let (ist, _) = extract::publish_install(
+        &base_dir,
         &archive,
-        &ver_dir,
+        &version,
+        nightly,
+        None,
         |count, total| {
             if let Ok(mut st) = app_state.lock() {
                 st.files_extracted = count;
@@ -1630,39 +1601,6 @@ fn run_local_install(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> a
             ctx.request_repaint();
         },
     )?;
-
-    // Write manifest
-    {
-        let mut st = app_state.lock().unwrap();
-        st.progress_text = "Writing manifest\u{2026}".into();
-    }
-    ctx.request_repaint();
-
-    let manifest_path = ver_dir.join("manifest.json");
-    manifest::write_manifest(&ver_dir, &extracted, &manifest_path)?;
-
-    // Update install state
-    {
-        let mut st = app_state.lock().unwrap();
-        st.progress_text = "Cleaning up\u{2026}".into();
-    }
-    ctx.request_repaint();
-
-    let mut ist = state::read_state(&base_dir)?;
-    let old_versions: Vec<_> = ist.old_versions().iter().map(|v| (*v).clone()).collect();
-    for old in &old_versions {
-        let _ = std::fs::remove_dir_all(&old.path);
-        ist.remove_version(&old.version);
-    }
-
-    let nightly = {
-        let st = app_state.lock().unwrap();
-        st.nightly
-    };
-
-    ist.add_version(&version, &ver_dir);
-    ist.set_channel(nightly);
-    state::write_state(&base_dir, &ist)?;
     state::self_copy(&base_dir, nightly)?;
 
     // Shortcuts
