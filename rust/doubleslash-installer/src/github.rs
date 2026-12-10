@@ -389,15 +389,12 @@ fn release_info_from_github(release: GhRelease) -> anyhow::Result<ReleaseInfo> {
 
     let mut archive_url = String::new();
     let mut archive_name = String::new();
-    let mut sha256_url = String::new();
     let mut manifest_url = String::new();
 
     for asset in &release.assets {
         if asset.name.ends_with(".7z") {
             archive_url = asset.browser_download_url.clone();
             archive_name = asset.name.clone();
-        } else if asset.name.ends_with(".sha256") {
-            sha256_url = asset.browser_download_url.clone();
         } else if asset.name == "releases_manifest.json" {
             manifest_url = asset.browser_download_url.clone();
         }
@@ -406,6 +403,13 @@ fn release_info_from_github(release: GhRelease) -> anyhow::Result<ReleaseInfo> {
     if archive_url.is_empty() {
         bail!("No .7z asset found in release {tag}");
     }
+    let checksum_name = format!("{archive_name}.sha256");
+    let sha256_url = release
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == checksum_name)
+        .map(|asset| asset.browser_download_url)
+        .unwrap_or_default();
 
     Ok(ReleaseInfo {
         tag,
@@ -547,6 +551,31 @@ pub fn verify_download(path: &Path, expected: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_release_selects_the_archives_own_optional_checksum() {
+        let asset = |name: &str| GhAsset {
+            name: name.to_owned(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+        };
+        let archive = "DoubleSlash-1.2.3-win64.7z";
+        let checksum = format!("{archive}.sha256");
+        let unrelated = "DoubleSlash-1.2.3-x64.msix.sha256";
+        let release = |assets| {
+            release_info_from_github(GhRelease {
+                tag_name: "v1.2.3".into(),
+                assets,
+            })
+            .expect("Windows release")
+        };
+        let with_sidecar = release(vec![asset(&checksum), asset(archive), asset(unrelated)]);
+        assert_eq!(
+            with_sidecar.sha256_url,
+            asset(&checksum).browser_download_url
+        );
+        let without_sidecar = release(vec![asset(archive), asset(unrelated)]);
+        assert!(without_sidecar.sha256_url.is_empty());
+    }
 
     #[test]
     fn fetch_nightly_release_uses_direct_github_download_urls() {
