@@ -2623,6 +2623,9 @@ impl ffi::AppBridge {
             Ok(s) => Arc::new(RwLock::new(s)),
             Err(e) => {
                 error!("Peer store error: {e}");
+                self.as_mut().set_session_banner(QString::from(
+                    "Contacts could not be read. They were left unchanged.",
+                ));
                 return;
             }
         };

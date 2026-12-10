@@ -178,6 +178,9 @@ impl PeerStore {
     }
 
     /// Open with the peers subkey, without granting identity signing authority.
+    ///
+    /// A file that cannot be read or decrypted is an error. The bytes on disk
+    /// stay as they are, so a later save cannot replace them with an empty store.
     pub fn open_with_key(key: &[u8; 32], path: &Path) -> Result<Self> {
         let mut store = Self {
             file_path: path.to_owned(),
@@ -185,89 +188,82 @@ impl PeerStore {
             records: HashMap::new(),
             blocked_identities: HashMap::new(),
         };
-        store.load();
+        store.load()?;
         Ok(store)
     }
 
-    /// Load records from disk; silently resets to empty on corruption.
-    pub fn load(&mut self) {
-        if self.file_path.exists() {
-            match std::fs::read(&self.file_path) {
-                Ok(envelope) => match decrypt_blob(&self.key, &envelope) {
-                    Ok(plaintext) => {
-                        match serde_json::from_slice::<serde_json::Value>(&plaintext) {
-                            Ok(doc) => {
-                                self.blocked_identities = doc
-                                    .get("blocked_identities")
-                                    .and_then(|v| {
-                                        serde_json::from_value::<HashMap<String, String>>(v.clone())
-                                            .ok()
-                                    })
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|(id, label)| {
-                                        (
-                                            id.trim_end_matches('=').to_owned(),
-                                            clean_local_name(&label),
-                                        )
-                                    })
-                                    .collect();
-                                if let Some(v) = doc["version"].as_u64() {
-                                    if v != 1 {
-                                        warn!("Peer store schema version {v} is newer than supported (1); \
-                                               some fields may be ignored");
-                                    }
-                                }
-                                if let Some(peers) = doc["peers"].as_array() {
-                                    for entry in peers {
-                                        match serde_json::from_value::<PeerRecord>(entry.clone()) {
-                                            Ok(mut rec) => {
-                                                rec.blocked |=
-                                                    self.blocked_identities.contains_key(
-                                                        rec.identity_pub.trim_end_matches('='),
-                                                    );
-                                                if rec.blocked {
-                                                    self.blocked_identities
-                                                        .entry(
-                                                            rec.identity_pub
-                                                                .trim_end_matches('=')
-                                                                .to_owned(),
-                                                        )
-                                                        .or_insert_with(|| {
-                                                            clean_local_name(&rec.display_name())
-                                                        });
-                                                }
-                                                self.records.insert(rec.peer_id.clone(), rec);
-                                            }
-                                            Err(e) => {
-                                                warn!("Skipping malformed peer record: {e}");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => warn!("Malformed peer store JSON: {e}"),
+    /// Load records from disk.
+    ///
+    /// A missing file is an empty store. A file that is present but cannot be
+    /// read, decrypted, or parsed is left unchanged and returned as an error.
+    /// One malformed peer record is skipped; the rest of a readable file loads.
+    pub fn load(&mut self) -> Result<()> {
+        let envelope = match std::fs::read(&self.file_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(self.unreadable(error)),
+        };
+        let plaintext =
+            decrypt_blob(&self.key, &envelope).map_err(|error| self.unreadable(error))?;
+        let doc: serde_json::Value =
+            serde_json::from_slice(&plaintext).map_err(|error| self.unreadable(error))?;
+
+        let mut blocked_identities: HashMap<String, String> = doc
+            .get("blocked_identities")
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, label)| {
+                (
+                    id.trim_end_matches('=').to_owned(),
+                    clean_local_name(&label),
+                )
+            })
+            .collect();
+        if let Some(version) = doc["version"].as_u64() {
+            if version != 1 {
+                warn!(
+                    "Peer store schema version {version} is newer than supported (1); \
+                     some fields may be ignored"
+                );
+            }
+        }
+        let mut records = HashMap::new();
+        if let Some(peers) = doc["peers"].as_array() {
+            for entry in peers {
+                match serde_json::from_value::<PeerRecord>(entry.clone()) {
+                    Ok(mut rec) => {
+                        rec.blocked |=
+                            blocked_identities.contains_key(rec.identity_pub.trim_end_matches('='));
+                        if rec.blocked {
+                            blocked_identities
+                                .entry(rec.identity_pub.trim_end_matches('=').to_owned())
+                                .or_insert_with(|| clean_local_name(&rec.display_name()));
                         }
+                        records.insert(rec.peer_id.clone(), rec);
                     }
-                    Err(e) => warn!("Failed to decrypt peer store: {e}"),
-                },
-                Err(e) => {
-                    warn!(
-                        "Failed to read peer store {}: {}",
-                        self.file_path.display(),
-                        e
-                    );
+                    Err(error) => warn!("Skipping malformed peer record: {error}"),
                 }
             }
         }
+        self.blocked_identities = blocked_identities;
+        self.records = records;
+        Ok(())
+    }
+
+    fn unreadable(&self, error: impl std::fmt::Display) -> ClientError {
+        ClientError::Store(format!(
+            "peer store {} is unreadable ({error}); it was left unchanged",
+            self.file_path.display()
+        ))
     }
 
     /// Persist records to disk as an encrypted envelope.
+    ///
+    /// The new envelope is flushed to a sibling file and then replaces
+    /// `peers.dat`. A failure leaves the previous file in place.
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.file_path, self.backup_snapshot()?)?;
+        crate::durable_file::replace_file(&self.file_path, &self.backup_snapshot()?)?;
         Ok(())
     }
 
@@ -1038,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_key_does_not_panic() {
+    fn wrong_key_leaves_the_store_unchanged() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(PEER_STORE_FILE);
         let id = make_identity();
@@ -1049,11 +1045,40 @@ mod tests {
             ..Default::default()
         });
         store.save().unwrap();
+        let before = std::fs::read(&path).unwrap();
 
-        // Different identity → wrong decryption key; should load empty silently
         let id2 = Identity::generate();
-        let store2 = PeerStore::open(&id2, Some(&path)).unwrap();
-        assert!(store2.is_empty());
+        let Err(error) = PeerStore::open(&id2, Some(&path)) else {
+            panic!("a store that cannot be decrypted must surface");
+        };
+        assert!(
+            error.to_string().contains("unreadable"),
+            "a store that cannot be decrypted must surface: {error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unreadable_peer_store_is_not_replaced() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(PEER_STORE_FILE);
+        let damaged = b"not-a-peer-store";
+        std::fs::write(&path, damaged).unwrap();
+        let id = make_identity();
+        let Err(error) = PeerStore::open(&id, Some(&path)) else {
+            panic!("garbage bytes must surface as unreadable");
+        };
+        assert!(error.to_string().contains("unreadable"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+
+        let key = id.derive_store_key(PEER_STORE_LABEL).unwrap();
+        let envelope = crate::crypto::encrypt_blob(&key, b"not-json").unwrap();
+        std::fs::write(&path, &envelope).unwrap();
+        let Err(error) = PeerStore::open(&id, Some(&path)) else {
+            panic!("a store that is not JSON must surface as unreadable");
+        };
+        assert!(error.to_string().contains("unreadable"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), envelope);
     }
 
     /// Wire-format field stability guard.

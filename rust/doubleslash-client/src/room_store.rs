@@ -286,12 +286,10 @@ impl RoomStore {
         Ok(())
     }
 
+    /// Flush the new envelope to a sibling file, then replace `my_rooms.dat`.
+    /// A failure leaves the previous file in place.
     fn save(&self) -> Result<()> {
-        let envelope = self.backup_snapshot()?;
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.file_path, envelope)?;
+        crate::durable_file::replace_file(&self.file_path, &self.backup_snapshot()?)?;
         Ok(())
     }
 
@@ -1058,6 +1056,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_room_store_is_not_replaced() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(ROOM_STORE_FILE);
+        let damaged = b"not-a-room-store";
+        std::fs::write(&path, damaged).unwrap();
+        let id = make_identity();
+        assert!(RoomStore::open(&id, Some(&path)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    }
+
+    #[test]
     fn add_and_reload() {
         let dir = tempdir().unwrap();
         let id = make_identity();
@@ -1103,7 +1112,8 @@ mod tests {
                     .with_supernode("node-X-unrelated"),
             )
             .unwrap();
-        let ps = crate::peer_store::PeerStore::open(&id, None).unwrap();
+        let ps =
+            crate::peer_store::PeerStore::open(&id, Some(&dir.path().join("peers.dat"))).unwrap();
         // Empty peer store — match by bare supernode_id only.
         let members = vec!["node-A-pub".into(), "node-B-pub".into()];
         let got = store.list_for_cluster_members(&ps, &members);
