@@ -1095,6 +1095,16 @@ mod tests {
         let frame = frame.expect("camera produced no frame");
         assert!(frame.is_consistent());
         assert_eq!((frame.width, frame.height), (w, h));
+
+        // A flat luma plane is an unstarted sensor or a buffer that was never
+        // filled. Plane lengths are right either way, so this is what separates
+        // a picture from the right number of bytes. Linux and macOS already
+        // assert it; a Windows converter that returns a blank buffer must too.
+        let first = frame.y[0];
+        assert!(
+            frame.y.iter().any(|&p| p != first),
+            "luma plane is a single flat value — capture produced no picture"
+        );
     }
 
     /// The Linux sibling of the test above, and the only thing that exercises
