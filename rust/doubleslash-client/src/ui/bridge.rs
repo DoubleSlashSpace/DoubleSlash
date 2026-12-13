@@ -453,6 +453,11 @@ pub mod ffi {
         #[rust_name = "room_invites_reset"]
         fn roomInvitesReset(self: Pin<&mut AppBridge>, error: QString);
 
+        /// A private room we tried to open refused our stored invite.
+        #[qsignal]
+        #[rust_name = "room_invite_refused"]
+        fn roomInviteRefused(self: Pin<&mut AppBridge>, message: QString);
+
         /// Hide an SFU room from the local Rooms sidebar (not deleted on the supernode).
         #[qinvokable]
         #[rust_name = "remove_room"]
@@ -10437,6 +10442,12 @@ fn dispatch_event(
                 if reason == "room_secret_rotated" && (voice_match || current_match) {
                     bridge.as_mut().room_invites_reset(QString::from(
                         "The owner reset room invites. Ask for a new invite.",
+                    ));
+                } else if reason == "invalid_token" && (voice_match || current_match) {
+                    // The node answered our stored token with a refusal. Say
+                    // so: rolling the join back alone looks like a flicker.
+                    bridge.as_mut().room_invite_refused(QString::from(
+                        "Your invite to this room is no longer valid. Ask a member for a new invite.",
                     ));
                 }
                 emit_peers_updated(bridge.as_mut());

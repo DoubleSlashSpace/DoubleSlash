@@ -2233,6 +2233,9 @@ ApplicationWindow {
         function onRoomInvitesReset(error) {
             confirmRemoveDialog.showResetResult(error)
         }
+        function onRoomInviteRefused(message) {
+            confirmRemoveDialog.showNotice(qsTr("Room invite"), message)
+        }
         function onRoomCreated(supernodeId, roomId, roomName, roomType, inviteToken) {
             roomPanel.switchToRoom(roomName, roomId, supernodeId)
             backend.joinRoomWithVoice(supernodeId, roomId)
@@ -2499,7 +2502,9 @@ ApplicationWindow {
     // including Escape, does nothing; only a footer button runs the action.
     Dialog {
         id: confirmRemoveDialog
-        title: kind === "resetResult" ? qsTr("Reset room invites") : qsTr("Are you sure?")
+        title: kind === "resetResult"
+            ? qsTr("Reset room invites")
+            : (kind === "notice" ? noticeTitle : qsTr("Are you sure?"))
         modal: true
         anchors.centerIn: parent
         closePolicy: Dialog.CloseOnEscape
@@ -2514,6 +2519,9 @@ ApplicationWindow {
         property string peerId: ""
         property string supernodeId: ""
         property string roomId: ""
+        property string noticeTitle: ""
+        // Only Close is offered: nothing is asked, something is reported.
+        readonly property bool informational: kind === "resetResult" || kind === "notice"
 
         function askPeer(id, message) {
             kind = "peer"
@@ -2553,6 +2561,13 @@ ApplicationWindow {
         function showResetResult(error) {
             kind = "resetResult"
             body = error || qsTr("Room invites reset. Copy a new invite to let people back in.")
+            open()
+        }
+
+        function showNotice(heading, message) {
+            kind = "notice"
+            noticeTitle = heading
+            body = message
             open()
         }
 
@@ -2630,7 +2645,7 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
 
                 StyledButton {
-                    text: confirmRemoveDialog.kind === "resetResult" ? qsTr("Close") : qsTr("Cancel")
+                    text: confirmRemoveDialog.informational ? qsTr("Close") : qsTr("Cancel")
                     onClicked: confirmRemoveDialog.close()
                 }
 
@@ -2642,7 +2657,7 @@ ApplicationWindow {
                 }
 
                 StyledButton {
-                    visible: confirmRemoveDialog.kind !== "resetResult"
+                    visible: !confirmRemoveDialog.informational
                     text: confirmRemoveDialog.kind === "hide"
                         ? qsTr("Hide")
                         : (confirmRemoveDialog.kind === "delete"
