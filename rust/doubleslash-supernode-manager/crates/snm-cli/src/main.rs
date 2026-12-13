@@ -11,9 +11,9 @@ use snm_core::{
 };
 use snm_supernode::{
     build_local_binary, cluster_sync_report, connect_host, install_instance, invite_instance,
-    lifecycle, logs_instance, ping_host, push_config_instance, resolve_install_binary,
-    status_instance, uninstall_instance, ClusterCache, ClusterRoster, InstanceLayout,
-    LifecycleAction, LocalBuildTool,
+    lifecycle, logs_instance, normalize_peer_id, ping_host, push_config_instance,
+    resolve_install_binary, revoke_instance, status_instance, uninstall_instance, ClusterCache,
+    ClusterRoster, InstanceLayout, LifecycleAction, LocalBuildTool,
 };
 use snm_transport::{SshBackend, SshTransport};
 use tracing_subscriber::EnvFilter;
@@ -107,6 +107,24 @@ enum Command {
     Invite {
         #[command(flatten)]
         selector: TargetArgs,
+    },
+    /// Revoke peers the supernode trusts: closes their relay, removes them
+    /// from rooms, and refuses them if they return. Applies to every server of
+    /// a selected instance's cluster. Takes effect within seconds, no restart.
+    Revoke {
+        #[command(flatten)]
+        selector: TargetArgs,
+        /// Peer public id(s), base64url, padded or not
+        #[arg(required = true)]
+        peers: Vec<String>,
+    },
+    /// Lift a revocation made with `revoke` (same cluster widening)
+    Unrevoke {
+        #[command(flatten)]
+        selector: TargetArgs,
+        /// Peer public id(s), base64url, padded or not
+        #[arg(required = true)]
+        peers: Vec<String>,
     },
     /// Run a shell command on the remote host (first matching instance)
     Exec {
@@ -238,6 +256,12 @@ async fn run() -> Result<()> {
             lines,
         } => cmd_logs(&inventory, selector, follow, lines, ssh_backend).await,
         Command::Invite { selector } => cmd_invite(&inventory, selector, ssh_backend).await,
+        Command::Revoke { selector, peers } => {
+            cmd_revoke(&inventory, selector, &peers, true, ssh_backend).await
+        }
+        Command::Unrevoke { selector, peers } => {
+            cmd_revoke(&inventory, selector, &peers, false, ssh_backend).await
+        }
         Command::Exec { selector, command } => {
             cmd_exec(&inventory, selector, &command, ssh_backend).await
         }
@@ -452,6 +476,88 @@ async fn cmd_invite(path: &PathBuf, args: TargetArgs, backend: SshBackend) -> Re
         println!("{}", invite.label);
         println!("  source: {}", invite.source_path);
         println!("  invite: {}", invite.invite_url);
+    }
+    Ok(())
+}
+
+async fn cmd_revoke(
+    path: &PathBuf,
+    args: TargetArgs,
+    peers: &[String],
+    revoke: bool,
+    backend: SshBackend,
+) -> Result<()> {
+    let ids = peers
+        .iter()
+        .map(|peer| normalize_peer_id(peer))
+        .collect::<Result<Vec<_>>>()?;
+    let inv = Inventory::load(path)?;
+    let selector = selector_from(args);
+
+    // A client of a cluster fails over between its servers, so a revocation
+    // on one member alone would not keep it out: widen to every member.
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for resolved in inv.resolve_instances(&selector)? {
+        let host = resolved.host.name.clone();
+        let instance = resolved.instance.id.clone();
+        for cluster in inv.clusters_for_instance(&host, &instance) {
+            for member in &cluster.members {
+                if let Some((h, i)) = member.split_once('/') {
+                    if !targets.iter().any(|(th, ti)| th == h && ti == i) {
+                        if h != host || i != instance {
+                            println!("including {member} (cluster {})", cluster.id);
+                        }
+                        targets.push((h.to_string(), i.to_string()));
+                    }
+                }
+            }
+        }
+        if !targets
+            .iter()
+            .any(|(th, ti)| *th == host && *ti == instance)
+        {
+            targets.push((host, instance));
+        }
+    }
+
+    let mut failed = Vec::new();
+    for (host, instance) in targets {
+        let member = Selector::from_flags(Some(host.clone()), Some(instance.clone()), false);
+        let resolved = inv
+            .resolve_instances(&member)?
+            .into_iter()
+            .next()
+            .with_context(|| format!("{host}/{instance} is not in the inventory"))?;
+        let transport = ssh_transport(resolved.host, backend);
+        match revoke_instance(&transport, &resolved, &ids, revoke).await {
+            Ok(report) if report.changed.is_empty() => {
+                println!(
+                    "{}: nothing to change ({})",
+                    report.label,
+                    if revoke {
+                        "already revoked"
+                    } else {
+                        "not revoked"
+                    }
+                );
+            }
+            Ok(report) => {
+                let verb = if revoke { "revoked" } else { "restored" };
+                for id in &report.changed {
+                    println!("{}: {verb} {id}", report.label);
+                }
+            }
+            Err(err) => {
+                eprintln!("{host}/{instance}: {err:#}");
+                failed.push(format!("{host}/{instance}"));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "revocation list not updated on {} — re-run for those servers",
+            failed.join(", ")
+        );
     }
     Ok(())
 }

@@ -48,8 +48,11 @@ roster, certificate or peer trust record alone is not a membership grant.
 A room certificate lets any member recreate a room a node has forgotten, but
 only as the owner signed it: a member cannot change its type, policy or owner,
 and no other key can certify the owner's room id. The join secret is a bearer
-credential shared by every invite link for the room. Removing someone means
-rotating it under a later certificate, and no client offers that yet. A member
+credential shared by every invite link for the room. The owner can reset
+invites on desktop or Android. Updated hosts that process the rotation
+reject old credentials and remove other members from voice and chat.
+Re-invite the members who should keep access. A cluster member that has yet
+to receive the rotation can still accept the old credential. A member
 can also bring back a room its owner removed, as Remove only removes it on the
 owner's devices.
 

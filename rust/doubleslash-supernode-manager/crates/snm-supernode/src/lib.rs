@@ -10,6 +10,7 @@ mod layout;
 mod manifest;
 mod ops;
 mod release;
+mod revoke;
 mod ssh_access;
 mod systemd;
 
@@ -25,5 +26,6 @@ pub use layout::*;
 pub use manifest::*;
 pub use ops::*;
 pub use release::*;
+pub use revoke::*;
 pub use ssh_access::*;
 pub use systemd::*;

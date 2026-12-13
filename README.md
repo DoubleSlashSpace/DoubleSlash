@@ -106,6 +106,8 @@ Desktop UPnP can map ports when the router supports it and the setting is enable
 
 Rooms require a supernode. Direct one-to-one sessions do not, provided the peers can reach each other. Direct calls that fail to connect can fall back after five seconds to a temporary private SFU room on a trusted supernode. Relay tickets renew automatically. The supernode endpoint mailbox replays a peer's signed endpoint update only while that signature is still inside the client's five-minute freshness window.
 
+To revoke access to an owned private room, open its room menu on desktop or Android and choose **Reset Room Invites**. The reset ends everyone else's voice and chat access and invalidates old invitations. Use **Copy Room Invite** to send a fresh link to the people you want to let back in. A reset needs an updated supernode, and a cluster applies it as its updated members receive the change.
+
 ## Running a Supernode
 
 The standalone supernode does not require Qt. Release workflows package Linux x86_64, Linux ARM64, and Windows x86_64 binaries with SHA-256 sidecars. The [operator guide](docs/SUPERNODE.md) covers listeners, room policy, portal assets and persistent state. The [manager guide](docs/supernode-manager.md) covers Linux/systemd provisioning, CLI/TUI deployment and clustering.

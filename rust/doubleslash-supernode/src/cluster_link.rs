@@ -33,6 +33,7 @@ use crate::cluster::ClusterMembership;
 use crate::identity::Identity;
 use crate::relay::{build_quinn_client_config, build_quinn_server_config, extract_peer_id};
 use crate::space::SignedSpaceRoot;
+use doubleslash_features::room_cert::RoomSecretRotation;
 
 /// Reconnect backoff bounds for dialing a peer member.
 const DIAL_BACKOFF_START: Duration = Duration::from_secs(1);
@@ -63,10 +64,14 @@ pub struct ClusterMsg {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClusterMsgKind {
     /// First frame on a link: announce the cluster id we believe we're in.
-    Hello { cluster_id: String },
+    Hello {
+        cluster_id: String,
+    },
     /// The full set of `room_id`s the sender currently has local subscribers
     /// for. Sent periodically and on change; replaces the sender's prior set.
-    Subscriptions { rooms: Vec<String> },
+    Subscriptions {
+        rooms: Vec<String>,
+    },
     /// A room broadcast to replicate. `raw` is the already-signed, opaque
     /// client message (e.g. an `SfuChat` envelope) verbatim.
     Replicate {
@@ -81,7 +86,9 @@ pub enum ClusterMsgKind {
     /// certificate only — per-peer private-room ACLs are *not*
     /// cluster-replicated; cold members admit via Space proof, the secret the
     /// certificate commits to, or creator self-admit.
-    RoomRoster { rooms: Vec<RoomDescriptor> },
+    RoomRoster {
+        rooms: Vec<RoomDescriptor>,
+    },
     /// A client-authorization grant: trust `identity_pub` (add to the peer store,
     /// relay allow-list, and access grants) so any member accepts the client's
     /// signaling/relay after it fails over. Idempotent.
@@ -110,7 +117,9 @@ pub enum ClusterMsgKind {
     /// Sent on link-up and periodically so cold / restarted members converge
     /// on the same trusted-client set without re-inviting each peer. Receivers
     /// apply each entry via the same path as a single [`ClusterMsgKind::PeerAuth`].
-    PeerAuthRoster { peers: Vec<PeerAuthDescriptor> },
+    PeerAuthRoster {
+        peers: Vec<PeerAuthDescriptor>,
+    },
     /// Sent once after `Hello` to advertise this node's software version.
     VersionInfo {
         version: String,
@@ -120,7 +129,12 @@ pub enum ClusterMsgKind {
     /// A verified signed Space root to reconcile (authenticated room-set sync).
     /// Sent on change; receivers keep the highest epoch per `(space_id, signer)`
     /// after re-verifying the owner signature.
-    SpaceRoot { root: SignedSpaceRoot },
+    SpaceRoot {
+        root: SignedSpaceRoot,
+    },
+    RoomSecretRotation {
+        rotation: RoomSecretRotation,
+    },
 }
 
 /// One client-authorization entry as advertised in a [`ClusterMsgKind::PeerAuthRoster`].
@@ -335,10 +349,17 @@ pub struct ClusterLink {
     /// Set in [`ClusterLink::start`]; source of truth for the periodic Space-root
     /// re-gossip (and the initial advertise on a freshly-established link).
     local_space_roots: RwLock<Option<LocalSpaceRootsFn>>,
+    room_rotations: RwLock<Option<RoomRotationSync>>,
     /// Fired by [`ClusterLink::shutdown`] to stop all background loops.
     shutdown: Arc<Notify>,
     /// The accept-side endpoint, retained so shutdown can close it.
     server_endpoint: RwLock<Option<Endpoint>>,
+}
+
+#[derive(Clone)]
+pub struct RoomRotationSync {
+    pub load: Arc<dyn Fn() -> Vec<RoomSecretRotation> + Send + Sync>,
+    pub apply: Arc<dyn Fn(RoomSecretRotation) + Send + Sync>,
 }
 
 impl ClusterLink {
@@ -362,6 +383,7 @@ impl ClusterLink {
             local_room_roster: RwLock::new(None),
             local_peer_auth_roster: RwLock::new(None),
             local_space_roots: RwLock::new(None),
+            room_rotations: RwLock::new(None),
             shutdown: Arc::new(Notify::new()),
             server_endpoint: RwLock::new(None),
         })
@@ -432,6 +454,22 @@ impl ClusterLink {
             &self.identity,
         );
         self.send_to_all_peers(&msg.encode_frame());
+    }
+
+    pub fn set_room_rotation_sync(&self, sync: RoomRotationSync) {
+        *self.room_rotations.write() = Some(sync);
+    }
+
+    pub fn replicate_room_rotation(&self, rotation: &RoomSecretRotation) {
+        self.send_to_all_peers(&self.room_rotation_frame(rotation.clone()));
+    }
+
+    fn room_rotation_frame(&self, rotation: RoomSecretRotation) -> Vec<u8> {
+        ClusterMsg::signed(
+            ClusterMsgKind::RoomSecretRotation { rotation },
+            &self.identity,
+        )
+        .encode_frame()
     }
 
     /// Send a pre-encoded frame to every connected peer member.
@@ -747,8 +785,24 @@ impl ClusterLink {
             }
         }
 
-        // Writer task: drain the outbound channel onto the stream.
+        // Sync durable revocation metadata even when no room is active. Keep
+        // the reader running during this transfer so two large ledgers
+        // cannot exhaust each other's stream credit before either reads.
+        let room_rotations = self.room_rotations.read().clone();
+        let identity = self.identity.clone();
         let writer = tokio::spawn(async move {
+            if let Some(sync) = room_rotations {
+                for rotation in (sync.load)() {
+                    let frame = ClusterMsg::signed(
+                        ClusterMsgKind::RoomSecretRotation { rotation },
+                        &identity,
+                    )
+                    .encode_frame();
+                    if send.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
             while let Some(frame) = rx.recv().await {
                 if send.write_all(&frame).await.is_err() {
                     break;
@@ -874,6 +928,11 @@ impl ClusterLink {
             }
             ClusterMsgKind::SpaceRoot { root } => {
                 (self.on_space_root)(root);
+            }
+            ClusterMsgKind::RoomSecretRotation { rotation } => {
+                if let Some(sync) = self.room_rotations.read().clone() {
+                    (sync.apply)(rotation);
+                }
             }
         }
     }
@@ -1305,6 +1364,20 @@ mod tests {
         let id_a = Identity::generate();
         let id_b = Identity::generate();
         let (a_pub, b_pub) = (id_a.public_id(), id_b.public_id());
+        let owner = Identity::generate();
+        let previous = doubleslash_features::RoomCertificate::new(
+            &owner.public_id(),
+            "Forgotten private room",
+            "private",
+            "owner",
+            "old",
+            1,
+        );
+        let rotated = previous
+            .rotated("new", 2, |bytes| owner.sign(bytes).to_vec())
+            .unwrap();
+        let watermark = rotated.secret_rotation().unwrap();
+        let received_rotations = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         // A hosts one durable room, advertised via `local_room_roster`.
         let a_roster: LocalRoomRosterFn = Arc::new(|| {
@@ -1334,24 +1407,36 @@ mod tests {
             &a_pub,
             &b_pub,
             |mem_a| {
-                ClusterLink::new(
+                let link = ClusterLink::new(
                     id_a.clone(),
                     mem_a,
                     no_repl.clone(),
                     no_roster_rx.clone(),
                     no_auth.clone(),
                     no_root.clone(),
-                )
+                );
+                let watermark = watermark.clone();
+                link.set_room_rotation_sync(RoomRotationSync {
+                    load: Arc::new(move || vec![watermark.clone()]),
+                    apply: Arc::new(|_| {}),
+                });
+                link
             },
             |mem_b| {
-                ClusterLink::new(
+                let link = ClusterLink::new(
                     id_b.clone(),
                     mem_b,
                     no_repl.clone(),
                     on_roster_b.clone(),
                     no_auth.clone(),
                     no_root.clone(),
-                )
+                );
+                let received = Arc::clone(&received_rotations);
+                link.set_room_rotation_sync(RoomRotationSync {
+                    load: Arc::new(Vec::new),
+                    apply: Arc::new(move |rotation| received.lock().push(rotation)),
+                });
+                link
             },
             TestRosters {
                 rooms: rooms.clone(),
@@ -1370,13 +1455,14 @@ mod tests {
         // on-establish (and periodic) roster advertisement.
         let mut delivered = false;
         for _ in 0..100 {
-            if !materialized.lock().is_empty() {
+            if !materialized.lock().is_empty() && !received_rotations.lock().is_empty() {
                 delivered = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(delivered, "B never received A's durable room roster");
+        assert_eq!(received_rotations.lock().first(), Some(&watermark));
         {
             let got = materialized.lock();
             assert_eq!(got[0].room_id, "93735a1f6ac6446c");

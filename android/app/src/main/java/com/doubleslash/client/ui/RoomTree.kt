@@ -882,6 +882,7 @@ internal class RoomTreeActions(
     val onMoveRoom: (Room, Int) -> Unit = { _, _ -> },
     /** Copy a shareable link for this room. */
     val onCopyInvite: (Room) -> Unit = {},
+    val onResetInvites: (Room) -> Unit = {},
     /** Pick a contact and copy a link bound to them. */
     val onInviteContact: (Room) -> Unit = {},
     /** Leave the voice room we are in: the hang-up on its row, as the voice dock's Leave. */
@@ -1263,6 +1264,7 @@ private fun RoomNodeRow(row: TreeRow.RoomNode, state: AppState, fold: TreeFold, 
     var menuOpen by remember(room.key) { mutableStateOf(false) }
     var confirmHide by remember(room.key) { mutableStateOf(false) }
     var confirmDelete by remember(room.key) { mutableStateOf(false) }
+    var confirmResetInvites by remember(room.key) { mutableStateOf(false) }
     Box {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1478,6 +1480,16 @@ private fun RoomNodeRow(row: TreeRow.RoomNode, state: AppState, fold: TreeFold, 
                 }
             }
             if (canRemove) {
+                if (room.canResetInvites) {
+                    TreeMenuItem(
+                        R.drawable.ic_invite,
+                        "Reset room invites…",
+                        enabled = listed,
+                    ) {
+                        menuOpen = false
+                        confirmResetInvites = true
+                    }
+                }
                 TreeMenuItem(
                     R.drawable.ds_trash,
                     "Remove room",
@@ -1539,6 +1551,27 @@ private fun RoomNodeRow(row: TreeRow.RoomNode, state: AppState, fold: TreeFold, 
                         }) { Text("Room and history", color = ds.danger) }
                         SquareTextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
                     }
+                },
+            )
+        }
+        if (confirmResetInvites) {
+            DsDialog(
+                onDismissRequest = { confirmResetInvites = false },
+                title = { Text("Reset room invites?") },
+                text = {
+                    Text(
+                        "Existing invite links will stop working. Everyone else will lose access " +
+                            "to chat and voice. Send new invites to the people you want to let back in.",
+                    )
+                },
+                confirmButton = {
+                    SquareTextButton(onClick = {
+                        confirmResetInvites = false
+                        actions.onResetInvites(room)
+                    }) { Text("Reset invites", color = ds.danger) }
+                },
+                dismissButton = {
+                    SquareTextButton(onClick = { confirmResetInvites = false }) { Text("Cancel") }
                 },
             )
         }

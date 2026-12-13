@@ -628,30 +628,52 @@ impl QUICRelayServer {
     }
 
     pub fn leave_room_endpoint(&self, peer_id: &str, device: Option<DeviceId>) {
+        self.leave_room_endpoint_in(peer_id, device, None);
+    }
+
+    pub fn leave_room_endpoint_in(
+        &self,
+        peer_id: &str,
+        device: Option<DeviceId>,
+        room_id: Option<&str>,
+    ) {
         // Normalize: strip base64url padding to match extract_peer_id format
         let peer_id = peer_id.trim_end_matches('=');
         let mut state = self.state.write();
         let room = state
             .peers
-            .get_endpoint_mut(peer_id, device)
-            .and_then(|peer| peer.room_id.take())
+            .get_endpoint(peer_id, device)
+            .and_then(|peer| peer.room_id.clone())
             .or_else(|| {
-                device.and_then(|device| {
-                    state
-                        .room_assignments
-                        .get_endpoint(peer_id, Some(device))
-                        .cloned()
-                })
+                (device.is_some() || room_id.is_some())
+                    .then(|| {
+                        state
+                            .room_assignments
+                            .get_endpoint(peer_id, device)
+                            .cloned()
+                    })
+                    .flatten()
             });
-        state
-            .room_assignments
-            .remove_endpoint_if(peer_id, device, |_| true);
+        if room_id.is_none() || room.as_deref() == room_id {
+            if let Some(peer) = state.peers.get_endpoint_mut(peer_id, device) {
+                peer.room_id = None;
+            }
+            state
+                .room_assignments
+                .remove_endpoint_if(peer_id, device, |_| true);
+        }
+        let room = room_id.map(str::to_owned).or(room);
         if let Some(room) = room {
-            if !state
+            let active = state
                 .peers
                 .endpoints(peer_id)
-                .any(|(_, peer)| peer.room_id.as_deref() == Some(&room))
-            {
+                .any(|(_, peer)| peer.room_id.as_deref() == Some(&room));
+            let pending = room_id.is_some()
+                && state
+                    .room_assignments
+                    .endpoints(peer_id)
+                    .any(|(_, assigned)| assigned == &room);
+            if !active && !pending {
                 if let Some(members) = state.rooms.get_mut(&room) {
                     members.remove(peer_id);
                     if members.is_empty() {
@@ -1198,40 +1220,25 @@ fn handle_datagram(
     if target_idx == wire::BROADCAST_INDEX && feature_id == "room.audio.sfu" {
         let bridge = bridges.room_audio.read().clone();
         if let Some(bridge) = bridge {
-            // Prefer room_id from the signed SfuAudio payload (always present
-            // on a well-formed frame). Fall back to the relay peer's last
-            // join_room assignment — which can be missing after a reconnect
-            // race or if SfuJoin beat the QUIC session by a few ms.
-            let payload_room = room_id_from_room_audio_payload(payload);
-            let room_id = payload_room.clone().or_else(|| from.room_id.clone());
-            // Heal a missing peer.room_id so subsequent frames and bookkeeping
-            // stay consistent without waiting for another SfuJoin.
-            if from.room_id.is_none() {
-                if let Some(ref rid) = payload_room {
-                    drop(st);
-                    {
-                        let mut stw = state.write();
-                        if let Some(peer) = stw.peers.get_endpoint_mut(from_peer, from_device) {
-                            peer.room_id = Some(rid.clone());
-                        }
-                        stw.rooms
-                            .entry(rid.clone())
-                            .or_default()
-                            .insert(from_peer.to_string());
-                    }
-                } else {
-                    drop(st);
-                }
-            } else {
-                drop(st);
-            }
-            let inner = payload.to_vec();
+            // A signed audio frame identifies its sender, but only SfuJoin
+            // assigns a room. In particular a late frame must not restore a
+            // relay assignment removed by a leave or secret rotation.
+            let room_id = from
+                .room_id
+                .as_ref()
+                .or_else(|| st.room_assignments.get_endpoint(from_peer, from_device))
+                .filter(|room| {
+                    room_id_from_room_audio_payload(payload)
+                        .is_none_or(|claimed| claimed == room.as_str())
+                })
+                .cloned();
+            drop(st);
             if let Some(room_id) = room_id {
-                (bridge)(from_peer.to_string(), sender_index, room_id, inner);
-            } else {
-                debug!(
-                    "[relay] room.audio.sfu from {} has no room_id (peer state or payload); dropping",
-                    &from_peer[..12.min(from_peer.len())]
+                (bridge)(
+                    from_peer.to_string(),
+                    sender_index,
+                    room_id,
+                    payload.to_vec(),
                 );
             }
             return;
@@ -2826,6 +2833,10 @@ mod tests {
 
         let srv =
             QUICRelayServer::new(server_id.clone(), test_features()).with_signing_key(server_key);
+        let (frames, mut received) = tokio::sync::mpsc::unbounded_channel();
+        srv.set_room_audio_bridge(Arc::new(move |_, _, room, _| {
+            let _ = frames.send(room);
+        }));
         let port = srv.start("127.0.0.1:0".parse().unwrap()).await.unwrap();
 
         let client_key = SigningKey::generate(&mut crate::identity::os_rng());
@@ -2848,7 +2859,32 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(srv.stats().active_rooms, 1);
 
-        srv.leave_room(&client_id);
+        let voice = Bytes::from(
+            [
+                [
+                    wire::BROADCAST_INDEX,
+                    doubleslash_features::channel_frame::ROOM_AUDIO_TAG,
+                ]
+                .as_slice(),
+                br#"{"type":"sfu_audio","payload":{"room_id":"temp-room"}}"#,
+            ]
+            .concat(),
+        );
+        conn.send_datagram(voice.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("temp-room"),
+        );
+        srv.leave_room_endpoint_in(&client_id, None, Some("temp-room"));
+        conn.send_datagram(voice).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), received.recv())
+                .await
+                .is_err()
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(srv.stats().active_rooms, 0);
 

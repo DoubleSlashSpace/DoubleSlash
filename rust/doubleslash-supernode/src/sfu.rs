@@ -2,6 +2,7 @@
 // SFU room management: room lifecycle, participant tracking, room types.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,10 @@ use tracing::{debug, info};
 
 use crate::crypto::generate_nonce_hex;
 use doubleslash_features::device::{DeviceId, MAX_LIVE_DEVICE_ROUTES};
+use doubleslash_features::room_cert::RoomSecretRotation;
 use doubleslash_features::RoomCertificate;
+
+pub(crate) type RoomEndpoint = (String, Option<DeviceId>);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DeviceMembership {
@@ -106,7 +110,7 @@ pub struct SFURoom {
     /// Text-chat subscribers (not voice-joined)
     subscribers: std::collections::HashSet<String>,
     /// A contact remains present while any of its devices is participating.
-    device_members: HashMap<(String, Option<DeviceId>), DeviceMembership>,
+    device_members: HashMap<RoomEndpoint, DeviceMembership>,
     /// Allowed peers for private rooms
     allowed: std::collections::HashSet<String>,
     /// Single-use tokens this node minted: token → InviteToken
@@ -510,12 +514,16 @@ impl SFURoom {
 /// Manages all SFU rooms.
 pub struct SFURoomManager {
     rooms: HashMap<String, SFURoom>,
+    rotations: HashMap<(String, String), RoomSecretRotation>,
+    rotation_path: Option<PathBuf>,
 }
 
 impl SFURoomManager {
     pub fn new() -> Self {
         let mut mgr = Self {
             rooms: HashMap::new(),
+            rotations: HashMap::new(),
+            rotation_path: None,
         };
         // Built-in lobby (never idle-GC'd); peers cannot disable via room policy.
         let mut default_room =
@@ -525,8 +533,131 @@ impl SFURoomManager {
         mgr
     }
 
+    pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
+        let path = data_dir.join("room_secret_rotations.json");
+        let mut manager = Self::new();
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                for rotation in serde_json::from_slice::<Vec<RoomSecretRotation>>(&raw)? {
+                    anyhow::ensure!(rotation.verify(), "Invalid persisted room secret rotation");
+                    manager
+                        .rotations
+                        .insert(Self::rotation_key(&rotation), rotation);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        manager.rotation_path = Some(path);
+        Ok(manager)
+    }
+
+    fn rotation_key(rotation: &RoomSecretRotation) -> (String, String) {
+        (
+            rotation.room_id.clone(),
+            normalize_peer_id(&rotation.owner_pub),
+        )
+    }
+
+    pub fn secret_rotations(&self) -> Vec<RoomSecretRotation> {
+        self.rotations.values().cloned().collect()
+    }
+
+    pub fn requires_rotated_secret(&self, room_id: &str, owner: &str) -> bool {
+        self.rotations
+            .contains_key(&(room_id.to_owned(), normalize_peer_id(owner)))
+            || self
+                .rooms
+                .get(room_id)
+                .and_then(|r| r.certificate.as_ref())
+                .is_some_and(|c| c.secret_rotation().is_some())
+    }
+
+    pub fn blocks_space_admission(&self, room_id: &str, owner: &str, name: &str) -> bool {
+        self.requires_rotated_secret(room_id, owner)
+            || match self.rooms.get(room_id) {
+                Some(room) => {
+                    self.requires_rotated_secret(room_id, &room.creator_id)
+                        || room
+                            .certificate
+                            .as_ref()
+                            .is_some_and(|cert| !cert.is_owner(owner))
+                }
+                // A proof for a different owner cannot reserve a forgotten
+                // certified room's ID under a different Space.
+                None => {
+                    self.rotations.keys().any(|(id, _)| id == room_id)
+                        && !doubleslash_features::room_cert::room_id_matches(room_id, owner, name)
+                }
+            }
+    }
+
+    pub fn obsolete_certificate(&self, cert: &RoomCertificate) -> bool {
+        self.rotations
+            .get(&(cert.room_id.clone(), normalize_peer_id(&cert.owner_pub)))
+            .is_some_and(|rotation| !rotation.matches(cert))
+    }
+
+    /// Records a verified revocation before changing admission. Returns the
+    /// revoked endpoints, or None when the watermark was already known.
+    pub fn record_rotation(
+        &mut self,
+        rotation: RoomSecretRotation,
+    ) -> anyhow::Result<Option<Vec<RoomEndpoint>>> {
+        let key = Self::rotation_key(&rotation);
+        if self
+            .rotations
+            .get(&key)
+            .is_some_and(|held| !rotation.supersedes(held))
+        {
+            return Ok(None);
+        }
+        if let Some(path) = &self.rotation_path {
+            let directory = path.parent().unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            let records: Vec<_> = self
+                .rotations
+                .iter()
+                .filter(|(other, _)| *other != &key)
+                .map(|(_, record)| record)
+                .chain(std::iter::once(&rotation))
+                .collect();
+            serde_json::to_writer(file.as_file_mut(), &records)?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+        }
+        let mut revoked = Vec::new();
+        if let Some(room) = self
+            .rooms
+            .get_mut(&rotation.room_id)
+            .filter(|room| room.creator_id == key.1)
+        {
+            room.allowed.clear();
+            room.invite_tokens.clear();
+            room.device_members.retain(|(peer, device), _| {
+                if peer == &key.1 {
+                    return true;
+                }
+                revoked.push((peer.clone(), *device));
+                false
+            });
+            room.participants.retain(|peer, _| peer == &key.1);
+            room.subscribers.retain(|peer| peer == &key.1);
+            room.speaker_scores.retain(|peer, _| peer == &key.1);
+            room.active_speakers.retain(|peer| peer == &key.1);
+            // A watermark received from a sibling carries no definition.
+            // Stop checking the old commitment until someone presents the
+            // certificate that matches the watermark.
+            room.certificate = None;
+            room.mark_unused_if_empty();
+        }
+        self.rotations.insert(key, rotation);
+        Ok(Some(revoked))
+    }
+
     /// Create or return an existing peer-materialized room, with the safe
     /// `"owner"` invite policy. Returns `(room, created_new)`.
+    #[cfg(test)]
     pub fn create_room(
         &mut self,
         room_id: Option<&str>,
@@ -920,6 +1051,9 @@ impl SFURoomManager {
         if cert.room_id == DEFAULT_ROOM_ID {
             return CertApplied::Conflict;
         }
+        if self.obsolete_certificate(cert) {
+            return CertApplied::Stale;
+        }
         let room_type = if cert.is_private() {
             RoomType::Private
         } else {
@@ -1024,6 +1158,8 @@ pub enum CertApplied {
     Unchanged,
     /// The room belongs to another owner; the certificate was ignored.
     Conflict,
+    /// A later owner-signed rotation revoked this certificate.
+    Stale,
 }
 
 /// Outcome of an owner-checked invite-mint request
@@ -1574,6 +1710,67 @@ mod tests {
 
     /// A forgotten room comes back from its certificate, as its owner made
     /// it, and the committed secret admits a member any number of times.
+    #[test]
+    fn room_secret_rotation_evicts_endpoints_and_survives_restart_without_the_room() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rooms = SFURoomManager::open(directory.path()).unwrap();
+        let owner = crate::identity::Identity::generate();
+        let cert = RoomCertificate::new(
+            &owner.public_id(),
+            "Private",
+            "private",
+            "members",
+            "old",
+            1,
+        )
+        .signed(|bytes| owner.sign(bytes).to_vec());
+        let room_id = &cert.room_id;
+        assert_eq!(rooms.apply_certificate(&cert), CertApplied::Created);
+        assert!(rooms.join_room(&owner.public_id(), room_id).0);
+        assert!(rooms.validate_room_invite(room_id, "old", "guest"));
+        assert!(
+            rooms
+                .join_room_endpoint("guest", Some(DeviceId([1; 32])), room_id)
+                .0
+        );
+        assert!(rooms.subscribe_endpoint("guest", Some(DeviceId([2; 32])), room_id));
+        let minted = rooms.generate_invite_token(room_id, "guest").unwrap();
+
+        let rotated = cert
+            .rotated("new", 1, |bytes| owner.sign(bytes).to_vec())
+            .unwrap();
+        let rotation = rotated.secret_rotation().unwrap();
+        assert!(rotation.verify());
+        let revoked = rooms.record_rotation(rotation.clone()).unwrap().unwrap();
+        assert_eq!(revoked.len(), 2);
+        assert_eq!(
+            rooms.get_chat_recipients(room_id),
+            vec![normalize_peer_id(&owner.public_id())]
+        );
+        assert!(!rooms.validate_room_invite(room_id, "old", "guest"));
+        assert!(!rooms.validate_room_invite(room_id, &minted, "guest"));
+        assert!(!rooms.join_room("guest", room_id).0);
+        assert_eq!(rooms.apply_certificate(&rotated), CertApplied::Attached);
+        assert!(rooms.validate_room_invite(room_id, "new", "guest"));
+        assert!(rooms.join_room("guest", room_id).0);
+        assert!(rooms.record_rotation(rotation).unwrap().is_none());
+        assert!(rooms.join_room("guest", room_id).0);
+
+        let mut rooms = SFURoomManager::open(directory.path()).unwrap();
+        assert!(rooms.get_room(room_id).is_none());
+        assert!(rooms.requires_rotated_secret(room_id, &owner.public_id()));
+        assert!(rooms.blocks_space_admission(room_id, &owner.public_id(), "Private"));
+        assert!(rooms.blocks_space_admission(
+            room_id,
+            &crate::identity::Identity::generate().public_id(),
+            "Private"
+        ));
+        assert_eq!(rooms.apply_certificate(&cert), CertApplied::Stale);
+        assert_eq!(rooms.apply_certificate(&rotated), CertApplied::Created);
+        assert!(!rooms.validate_room_invite(room_id, "old", "guest"));
+        assert!(rooms.validate_room_invite(room_id, "new", "guest"));
+    }
+
     #[test]
     fn certificate_recreates_a_forgotten_room_and_its_secret_admits() {
         let mut mgr = SFURoomManager::new();

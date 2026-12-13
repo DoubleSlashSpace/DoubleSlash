@@ -107,6 +107,9 @@ fn apply_room_cert(entry: &mut RoomEntry) {
     if entry.creator_id.is_empty() {
         entry.creator_id = cert.owner_pub.clone();
     }
+    if !cert.rotation_signature.is_empty() && !cert.admits_secret(&entry.invite_token) {
+        entry.invite_token.clear();
+    }
 }
 
 impl RoomEntry {
@@ -548,6 +551,13 @@ impl RoomStore {
             }
             m.is_creator = m.is_creator || existing.is_creator;
             m.room_cert = newer_room_cert(&m.room_id, existing.room_cert.clone(), m.room_cert);
+            if m.room_cert.as_ref().is_some_and(|cert| {
+                !cert.rotation_signature.is_empty()
+                    && !cert.admits_secret(&m.invite_token)
+                    && cert.admits_secret(&existing.invite_token)
+            }) {
+                m.invite_token = existing.invite_token.clone();
+            }
             apply_room_cert(&mut m);
             m
         } else {
@@ -722,11 +732,11 @@ impl RoomStore {
         if cert.verify().is_err() {
             return Ok(false);
         }
-        let mut changed = false;
-        for entry in self
+        let mut previous = Vec::new();
+        for (key, entry) in self
             .rooms
-            .values_mut()
-            .filter(|e| e.room_id == cert.room_id)
+            .iter_mut()
+            .filter(|(_, e)| e.room_id == cert.room_id)
         {
             let before = entry.clone();
             entry.room_cert =
@@ -735,12 +745,98 @@ impl RoomStore {
             if entry.room_cert.as_ref() == Some(cert) && cert.admits_secret(secret) {
                 entry.invite_token = secret.to_owned();
             }
-            changed |= *entry != before;
+            if *entry != before {
+                previous.push((key.clone(), before));
+            }
         }
-        if changed {
-            self.save()?;
+        if previous.is_empty() {
+            return Ok(false);
         }
-        Ok(changed)
+        if let Err(error) = self.save() {
+            self.rooms.extend(previous);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn owned_private_room_cert(&self, room_id: &str, owner: &str) -> Option<RoomCertificate> {
+        if let Some(cert) = self.room_cert_for(room_id) {
+            return (cert.is_private() && cert.is_owner(owner)).then_some(cert);
+        }
+        let entry = self.rooms.values().find(|entry| {
+            entry.room_id == room_id && entry.room_type == "private" && entry.is_creator
+        })?;
+        let mut cert = RoomCertificate::new(
+            owner,
+            &entry.room_name,
+            "private",
+            &entry.invite_policy,
+            &entry.invite_token,
+            0,
+        );
+        if !doubleslash_features::room_cert::room_id_matches(room_id, owner, &entry.room_name) {
+            return None;
+        }
+        cert.room_id = room_id.to_owned();
+        Some(cert)
+    }
+
+    pub fn can_rotate_room_secret(&self, room_id: &str, owner: &str) -> bool {
+        self.owned_private_room_cert(room_id, owner).is_some()
+    }
+
+    /// Rotated private-room credentials this device can present.
+    ///
+    /// One entry per room: the newest stored certificate that carries a
+    /// rotation, with the secret that certificate commits to. A copy that
+    /// still holds the secret the rotation replaced is left out.
+    pub fn held_secret_rotations(&self) -> Vec<(RoomCertificate, String)> {
+        let mut best: std::collections::BTreeMap<String, (RoomCertificate, String)> =
+            std::collections::BTreeMap::new();
+        for entry in self.rooms.values() {
+            let Some(cert) = entry.room_cert.clone() else {
+                continue;
+            };
+            if cert.secret_rotation().is_none() || !cert.admits_secret(&entry.invite_token) {
+                continue;
+            }
+            let keep = match best.get(&entry.room_id) {
+                Some((held, _)) => &cert == held || cert.supersedes(held),
+                None => true,
+            };
+            if keep {
+                best.insert(entry.room_id.clone(), (cert, entry.invite_token.clone()));
+            }
+        }
+        best.into_values().collect()
+    }
+
+    /// Save the owner's new credential before publishing it. Reconnect replay
+    /// carries it even if the connection is interrupted during publication.
+    pub fn rotate_room_secret(
+        &mut self,
+        room_id: &str,
+        identity: &crate::identity::Identity,
+    ) -> Result<(RoomCertificate, String)> {
+        let cert = self
+            .owned_private_room_cert(room_id, &identity.public_id())
+            .ok_or_else(|| {
+                crate::error::ClientError::Store(
+                    "Only the private room owner can reset invites".into(),
+                )
+            })?;
+        let secret = crate::crypto::generate_nonce_hex(16);
+        let next = cert
+            .rotated(&secret, now_secs(), |bytes| identity.sign(bytes))
+            .ok_or_else(|| {
+                crate::error::ClientError::Store("Could not sign the room secret rotation".into())
+            })?;
+        if !self.set_room_cert(&next, &secret)? {
+            return Err(crate::error::ClientError::Store(
+                "Could not save the new room secret".into(),
+            ));
+        }
+        Ok((next, secret))
     }
 
     /// Keep a certificate the connection manager reports
@@ -1894,5 +1990,51 @@ mod tests {
             .unwrap()
             .room_cert
             .is_none());
+    }
+
+    /// Only a rotated certificate, and only with the secret it commits to.
+    #[test]
+    fn held_secret_rotations_returns_the_new_secret_only() {
+        let dir = tempdir().unwrap();
+        let id = make_identity();
+        let mut store = RoomStore::open(&id, Some(&dir.path().join(ROOM_STORE_FILE))).unwrap();
+        let owner = make_identity();
+        let first = owners_cert(&owner, "Den", "private", "old-secret", 1);
+        let rotated = first
+            .rotated("new-secret", 2, |b| owner.sign(b))
+            .expect("rotation");
+        store
+            .upsert(
+                RoomEntry::new(rotated.room_id.clone(), "Den")
+                    .with_supernode("sn-a")
+                    .with_invite_token("old-secret")
+                    .with_room_cert(Some(rotated.clone())),
+            )
+            .unwrap();
+        assert!(
+            store.held_secret_rotations().is_empty(),
+            "the secret the rotation replaced is not presented"
+        );
+        store
+            .upsert(
+                RoomEntry::new(rotated.room_id.clone(), "Den")
+                    .with_supernode("sn-b")
+                    .with_invite_token("new-secret")
+                    .with_room_cert(Some(rotated.clone())),
+            )
+            .unwrap();
+        let plain = owners_cert(&owner, "Other", "private", "sec", 1);
+        store
+            .upsert(
+                RoomEntry::new(plain.room_id.clone(), "Other")
+                    .with_supernode("sn-a")
+                    .with_invite_token("sec")
+                    .with_room_cert(Some(plain)),
+            )
+            .unwrap();
+        let held = store.held_secret_rotations();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, rotated);
+        assert_eq!(held[0].1, "new-secret");
     }
 }

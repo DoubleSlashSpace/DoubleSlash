@@ -169,6 +169,8 @@ pub enum MessageType {
     // Room creation
     SfuRoomCreate,
     SfuRoomCreated,
+    SfuRoomSecretRotate,
+    SfuRoomSecretRotated,
     SfuRoomInvite,
     SfuRoomInviteResult,
     SfuRoomInviteGenerate,
@@ -285,6 +287,8 @@ impl MessageType {
             Self::SpaceRootAnnounce => "space_root_announce",
             Self::SfuRoomCreate => "sfu_room_create",
             Self::SfuRoomCreated => "sfu_room_created",
+            Self::SfuRoomSecretRotate => "sfu_room_secret_rotate",
+            Self::SfuRoomSecretRotated => "sfu_room_secret_rotated",
             Self::SfuRoomInvite => "sfu_room_invite",
             Self::SfuRoomInviteResult => "sfu_room_invite_result",
             Self::SfuRoomInviteGenerate => "sfu_room_invite_generate",

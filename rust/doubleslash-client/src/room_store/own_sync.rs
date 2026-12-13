@@ -237,6 +237,19 @@ fn fill_missing(existing: &mut RoomEntry, incoming: &RoomEntry) -> bool {
         super::apply_room_cert(existing);
         changed = true;
     }
+    if let Some(cert) = &existing.room_cert {
+        if cert.secret_rotation().is_some() && !cert.admits_secret(&existing.invite_token) {
+            let token = if cert.admits_secret(&incoming.invite_token) {
+                incoming.invite_token.as_str()
+            } else {
+                ""
+            };
+            if existing.invite_token != token {
+                existing.invite_token = token.to_owned();
+                changed = true;
+            }
+        }
+    }
     changed
 }
 
@@ -854,6 +867,27 @@ mod tests {
             Some(&cert),
             "a certificate that does not verify never replaces ours"
         );
+
+        assert!(!phone.can_rotate_room_secret(&cert.room_id, &identity.public_id()));
+        let (rotated, secret) = phone.rotate_room_secret(&cert.room_id, &owner).unwrap();
+        desktop.set_room_cert(&rotated, "").unwrap();
+        assert!(desktop
+            .get(HOST, &cert.room_id)
+            .unwrap()
+            .invite_token
+            .is_empty());
+        merge(&mut desktop, &phone, &identity);
+        desktop
+            .upsert(
+                RoomEntry::new(&cert.room_id, "Den")
+                    .with_supernode(HOST)
+                    .with_invite_token("s")
+                    .with_room_cert(Some(cert.clone())),
+            )
+            .unwrap();
+        let got = desktop.get(HOST, &cert.room_id).unwrap();
+        assert_eq!(got.invite_token, secret);
+        assert_eq!(got.room_cert.as_ref(), Some(&rotated));
     }
 
     #[test]

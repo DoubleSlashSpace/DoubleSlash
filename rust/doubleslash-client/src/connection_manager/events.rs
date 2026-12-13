@@ -632,6 +632,22 @@ pub enum ConnectionCommand {
     RetryFile {
         transfer_id: String,
     },
+    /// Publish a rotation already saved to the local room store.
+    PublishRoomSecretRotation {
+        supernode_id: String,
+        room_cert: doubleslash_features::RoomCertificate,
+        invite_token: String,
+        reply_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    /// Hold a rotated certificate and the secret it commits to.
+    ///
+    /// Own-device sync writes that pair into the room store. The live manager
+    /// has to present the same certificate on the next room message, or it
+    /// keeps attaching the secret the rotation replaced.
+    LearnRoomCredential {
+        room_cert: doubleslash_features::RoomCertificate,
+        invite_token: String,
+    },
     /// Create a new SFU room on a supernode, or materialize a saved definition.
     CreateRoom {
         supernode_id: String,

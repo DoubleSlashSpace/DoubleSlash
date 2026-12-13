@@ -357,11 +357,16 @@ impl ConnectionManager {
             + ROOM_INVITE_TTL_SECS;
         // Every link carries the certificate, whoever made it, so a joiner can
         // bring the room back without its owner.
-        let room_cert = self
-            .room_creds
-            .get(room_id)
+        let credential = self.room_creds.get(room_id);
+        let room_cert = credential
             .map(|held| held.cert.to_json())
             .unwrap_or_default();
+        let invite_token = match credential.filter(|held| !held.cert.secret_hash.is_empty()) {
+            Some(held) if held.cert.admits_secret(invite_token) => invite_token,
+            Some(held) if invite_token.is_empty() && !held.secret.is_empty() => &held.secret,
+            Some(_) => return None,
+            None => invite_token,
+        };
         Some(build_room_invite_url(
             supernode_id,
             &supernode_hint,

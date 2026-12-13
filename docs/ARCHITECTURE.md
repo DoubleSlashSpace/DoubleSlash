@@ -290,6 +290,17 @@ then admits any member on any node; a string the owner never committed to
 admits no one. Without a certificate a node creates only the sender's own
 room.
 
+For an owned private room, **Reset Room Invites** generates a fresh secret,
+signs a later certificate and saves both before publishing the rotation. The
+host durably records the owner-signed revocation watermark, clears previous
+admissions and single-use invitations, removes non-owner chat and voice
+endpoints from the SFU and relay, and refreshes the membership roster for
+group-key rotation. New invites carry the replacement secret. The watermark
+also supersedes Space proof/grant admission for that certified room. Nodes
+replicate the watermark at rotation and on cluster link establishment. The
+watermark survives idle collection and restart and stores no room definition,
+join secret or membership list.
+
 Space Layer 1 represents nested rooms as a signed Merkle tree with parent IDs,
 signed roots, inclusion proofs and owner-signed grants. Private admission needs
 validated proof/grant, the certificate's secret, a single-use node token, local

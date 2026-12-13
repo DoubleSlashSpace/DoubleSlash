@@ -397,6 +397,7 @@ pub struct ConnectionManager {
     /// know it. Attached to every create, join, subscribe and invite for the
     /// room, so any member can bring it back on a node that forgot it.
     room_creds: HashMap<String, room_cert::RoomCredential>,
+    pending_room_rotations: HashMap<String, room_cert::PendingRoomRotation>,
     /// Rooms whose certificate we signed and the room store has not been told
     /// about yet; reported once the node confirms the room.
     unpersisted_room_certs: HashSet<String>,
@@ -653,6 +654,7 @@ impl ConnectionManager {
             local_video_active: false,
             pending_join_space_creds: HashMap::new(),
             room_creds: HashMap::new(),
+            pending_room_rotations: HashMap::new(),
             unpersisted_room_certs: HashSet::new(),
             pending_group_key_acks: HashMap::new(),
             group_key_requests: HashMap::new(),
@@ -1566,6 +1568,17 @@ impl ConnectionManager {
                             for peer_id in connected {
                                 self.send_handle_update_with(&peer_id, &handle).await;
                             }
+                        }
+                        ConnectionCommand::PublishRoomSecretRotation {
+                            supernode_id, room_cert, invite_token, reply_tx
+                        } => {
+                            self.publish_room_secret_rotation(&supernode_id, room_cert, &invite_token, reply_tx).await;
+                        }
+                        ConnectionCommand::LearnRoomCredential {
+                            room_cert,
+                            invite_token,
+                        } => {
+                            self.learn_room_cert(room_cert, &invite_token);
                         }
                         ConnectionCommand::CreateRoom {
                             supernode_id,

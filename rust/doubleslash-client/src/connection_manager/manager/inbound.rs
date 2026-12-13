@@ -1400,6 +1400,7 @@ impl ConnectionManager {
                     rooms_json,
                 });
             }
+            MessageType::SfuRoomSecretRotated => self.confirm_room_secret_rotation(&msg),
             MessageType::SfuRoomCreated => {
                 let denied = msg
                     .payload
@@ -1407,6 +1408,9 @@ impl ConnectionManager {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if denied {
+                    if let Some(room_id) = msg.payload.get("room_id").and_then(Value::as_str) {
+                        self.take_pending_materialize(&msg.sender, room_id);
+                    }
                     let reason = msg
                         .payload
                         .get("reason")
@@ -1660,6 +1664,24 @@ impl ConnectionManager {
                             attempts: 0,
                         });
                     return;
+                }
+                if reason == "room_secret_rotated" {
+                    // A private room id names one room on every host. The kick
+                    // can arrive from a cluster sibling of the node we joined,
+                    // so drop every local subscription for that room, not only
+                    // the sender's key.
+                    let still_here =
+                        |key: &String| key.split_once(':').is_none_or(|(_, room)| room != room_id);
+                    self.chat_active_rooms.retain(&still_here);
+                    self.pending_private_room_joins.retain(&still_here);
+                    self.pending_private_room_subscribes.retain(&still_here);
+                    self.pending_room_join_retries
+                        .retain(|(_, room), _| room != &room_id);
+                    if self.current_room_id == room_id {
+                        self.current_room_id.clear();
+                        self.current_supernode_id.clear();
+                    }
+                    self.forget_room_keys(&supernode_id, &room_id);
                 }
                 self.emit_event(ConnectionEvent::RoomJoinRejected {
                     supernode_id,

@@ -50,11 +50,6 @@ installed Store package are still open:
   helpers from the read-only `WindowsApps` folder. Run direct/room calls,
   camera, screen and shared audio, files, portals, notifications/tray and
   backup/restore from the installed package, not the portable build.
-- **Desktop Report.** The desktop offers Block but no Report; the Android
-  share-sheet report has no Windows counterpart. Certification accepted the
-  current build, but a later update review may apply the Store's
-  user-generated-content policy more strictly. Add a desktop Report beside
-  Block, and do not declare one before it ships.
 
 ### Large file transfer acceptance
 
@@ -103,22 +98,34 @@ rotation/listener/network-cut checklist. Run
 
 Still open:
 
-- Unexplained: a desktop never received epochs 2 and 3, which suggests the
-  keyer's membership union briefly excluded it. The keyer now logs every union
-  change with its per-node snapshot sizes (`keyer view of room … changed via`)
-  and each rotation's recipients; capture the **keyer's** log next time. The
-  member should now recover by itself on the first frame it cannot open, so a
-  repeat shows up as a short gap plus a key request rather than lasting
-  silence.
+- The 2026-12-12 private-room capture is recorded under
+  [Results](docs/ACCEPTANCE.md#results). In "test it" the keyer's
+  `keyer view of room 716071e5 changed via` lines only added and removed the
+  member who joined and left. The member who stayed was sealed epochs 1, 2,
+  and 3 and installed each within a millisecond. The union did not drop that
+  member, so the old "never received epochs 2 and 3" case did not repeat and
+  there was no code change.
+- A later run the same night killed C, then killed B before any rotation
+  line. The cluster took about two minutes to drop each hard-killed member
+  (the earlier kills had rotated in about 150 ms). B was already dead when
+  the room went to epoch 1, so B never installed that epoch; A gave up the
+  ack after 16 attempts. B's own drop then rotated the room to epoch 2.
+  Restarted, B asked the keyer and installed epoch 2 in the same millisecond,
+  and A's log shows the same epoch. That is recovery after a missed epoch,
+  not a kill inside the rotation window. The firewall cut was not run
+  because the shell was not elevated. Nobody listened, so the ear check is
+  open. The item stays open.
 - Live test of per-cluster public-room keys. Group-key state for `default` is
   kept per cluster (`room_scope.rs`), and its key messages name the cluster in
   `room_nodes`; manager tests cover two unrelated clusters, a sibling learned
-  later and keys from builds without `room_nodes`. Not yet run between clients:
-  use two profiles, each on a different pair of unrelated nodes, and confirm
-  each public room keys, rotates and recovers on its own. The same run covers
-  the stricter key acceptance: a key is taken only from a sender the room's
-  roster lists, so a join whose key outruns its roster should still be keyed
-  within a second or two, by the keyer's reseal.
+  later and keys from builds without `room_nodes`. Not yet run between clients.
+  On 2026-12-12 the four acdc nodes used for the private-room capture,
+  including hmv4hle_, logged as one cluster, so that fleet cannot supply the
+  second unrelated pair. Use two profiles, each on a different pair of
+  unrelated nodes, and confirm each public room keys, rotates and recovers
+  on its own. The same run covers the stricter key acceptance: a key is taken
+  only from a sender the room's roster lists, so a join whose key outruns its
+  roster should still be keyed within a second or two, by the keyer's reseal.
 
 **Testing note:** the public `default` room is a bad place to test room E2E. It
 carries members on clients you do not control, and a single un-upgraded
@@ -130,26 +137,32 @@ Use a private two-party room.
 Direct 1:1 voice is proven. Distinct-identity desktop/phone chat passed
 2026-09-13. Remaining:
 
-1. **Room voice in a private two-party room.** The public `default` room never
-   produced audible audio because a third un-upgraded participant fought for
-   keyer. Retest after the group-key live capture above before drawing any
-   conclusion about the room path itself.
+1. **Room voice in a private two-party room.** On 2026-12-12, the tester heard
+   audio both ways between a Pixel 11 and the Windows nightly over the LAN
+   relay after the desktop switched to Voice Activation. The sustained
+   60-second check remains open. [Recorded result](docs/ACCEPTANCE.md#results)
 2. **Survive the background.** Doze, screen-off and Wi-Fi/cellular handover
-   still need recorded phone acceptance. Network-change handover is implemented:
-   WebSockets redial, QUIC probes on the same port, and a bounded handover window
-   retains room voice before ordinary failover resumes. Test both direct calls
-   and private-room voice, including an outage longer than that window.
+   still need recorded phone acceptance. In the 2026-12-12 short Wi-Fi cut,
+   the room node's WebSocket aborted about 650 ms before Android reported the
+   new network. After Wi-Fi returned, the stale cellular dial waited out its
+   timeout before the client verified the node and reconnected QUIC. No voice
+   rejoin was recorded. Cover both event orders and a network callback that
+   arrives during a dial, then retest direct calls and private rooms, including
+   an outage longer than the handover window.
 
 Both steps are scripted in [acceptance §2](docs/ACCEPTANCE.md#2-android-private-room-voice-and-the-background).
 
 ### Windows two-client + room media checklist
 
 Gate “video calls ship” on the written manual checklist, not compile. It is
-[acceptance §3](docs/ACCEPTANCE.md#3-windows-two-client--room-media); nobody has
-run it yet. It covers direct 1:1 camera on both legs, room fan-out with
-mid-join keyframe recovery and camera-off placeholders, the direct-call → SFU
-fallback still routing video, and the failure modes (no camera, camera in use,
-encoder unavailable, quota shed, stall vs intentional camera-off).
+[acceptance §3](docs/ACCEPTANCE.md#3-windows-two-client--room-media). A partial
+run on 2026-12-11 is recorded under [Results](docs/ACCEPTANCE.md#results):
+direct video, camera-off versus a stalled picture, and a camera held by another
+app were exercised on one machine. On 2026-12-12, a physical C270 frame survived
+VP9 encoding and private-room QUIC fan-out to two headless receivers. One kept
+receiving after the room rotated its key. Still open are the near-black camera
+tile, packaged two-camera fan-out, mid-join keyframe recovery, UDP-blocked
+fallback, missing-camera and encoder-less cases, and uplink throttling.
 
 ### A/V sync on a real network
 
@@ -354,17 +367,20 @@ or a virtual cable.
 ## Phase 4 — Android distribution
 
 App-side policy work for a first listing is in the tree (`targetSdk` 36,
-`specialUse` FGS, terms gate, disclosures, Report, locked portal WebView,
+`specialUse` FGS, terms gate, disclosures, locked portal WebView,
 incoming-call notifications). What is left is mostly Play Console, CI, and
 release hardening.
 
 1. **CI coverage.** `.github/workflows/android.yml` builds a debug APK on
-   `develop` pushes and publishes `android-nightly`. It does not run Gradle
-   unit tests or `cargo ndk` clippy (only `scripts/ci_local.*` does, when the
-   toolchain is present), and it does not gate pull requests.
-2. **Release APK hardening.** R8 rules exist (`app/proguard-rules.pro`) but a
-   minified release build has never been run. `bundleRelease` signs from
-   `DOUBLESLASH_KEYSTORE` when set; a Play upload key has not been used.
+   `develop` pushes and publishes `android-nightly`. That job also runs
+   `testDebugUnitTest`, `cargo ndk` clippy of the JNI library, and a minified
+   `assembleRelease`. It still does not gate pull requests. A GitHub run of
+   those steps has not been observed yet.
+2. **Release APK hardening.** The workflow runs `assembleRelease`, which
+   minifies and shrinks resources. An unset `ANDROID_KEYSTORE_B64` leaves that
+   APK unsigned; it is uploaded as a run artifact and is not the nightly
+   testers install. `bundleRelease` signs from `DOUBLESLASH_KEYSTORE` when
+   set; a Play upload key has not been used.
 3. <a id="access-local-network"></a>**Review local-network permissions before raising `targetSdk`.**
    The tree currently targets API 36. Verify the next target's permission
    behavior, implement the applicable request/rationale and test direct LAN
@@ -458,23 +474,22 @@ The client lookup and the `dddns://` invite hint are in the tree
   `dddns_name` / `is_dddns_lookup_name` only if that request is worth
   avoiding.
 
-### Room certificates: live acceptance and rotation
+### Room certificates: live acceptance
 
 Members carry the owner-signed room certificate on every room request, and a
 supernode recreates a forgotten room from it. Unit tests cover the node, the
 manager and the store. Still to do:
 
-- Live run on 2026-11-22 ([acceptance results](docs/ACCEPTANCE.md#results)):
-  B restored the room with A offline and a stranger's made-up token was
-  refused. Still to confirm: chat and voice actually flowing between A and B in
-  the restored room, and the same on the phone.
+- Two local Rust client sessions exchanged chat and decoded Opus after
+  certificate restoration and after invite reset on 2026-12-11. Installed
+  desktop and phone chat, microphone and speaker checks still need a live run,
+  including reset and re-invite through an upgraded cluster.
+  [Acceptance results](docs/ACCEPTANCE.md#results)
 - Rooms stored before certificates: the owner's next replay signs one. Until
   the owner connects, members of those rooms still depend on the room being
   held somewhere in the cluster.
 - A hidden room's certificate reaches the manager only from a room list or a
   replay, so opening a hidden room before either does not bring it back.
-- Secret rotation: the node accepts a later certificate with a new secret, but
-  no client offers it. Removing a member from a private room needs it.
 
 ### Supernode rows in the Rooms list: live acceptance
 

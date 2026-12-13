@@ -1822,6 +1822,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun copyRoomInviteFor(room: Room, peer: Peer) = mintRoomInvite(room, peer.peerId)
 
+    fun resetRoomInvites(room: Room) = viewModelScope.launch {
+        val reply = core.command("room.reset_invites") {
+            put("supernode_id", room.supernodeId)
+            put("room_id", room.roomId)
+        }
+        refreshRooms()
+        _state.update {
+            if (reply.ok) it.copy(notice = "Room invites reset. Copy a new invite to let people back in.")
+            else it.copy(error = reply.errorText)
+        }
+    }
+
     private fun mintRoomInvite(room: Room, peerId: String?) {
         viewModelScope.launch {
             val reply = core.command("room.invite") {
@@ -3474,6 +3486,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             "room_join_rejected" -> {
+                val reason = event.stringOrEmpty("reason")
+                if (reason == "room_secret_rotated") {
+                    val voice = _state.value.voiceRoom
+                    val roomId = event.stringOrEmpty("room_id")
+                    val inVoice = voice?.roomId == roomId
+                    if (inVoice) leaveRoomVoice()
+                    if (inVoice || isOpenRoom(event)) {
+                        pendingVoiceJoin = null
+                        _state.update { it.copy(error = "The owner reset room invites. Ask for a new invite.") }
+                    }
+                    return@onCoreEvent
+                }
                 if (!isOpenRoom(event)) return@onCoreEvent
                 pendingVoiceJoin = null
                 _state.update {

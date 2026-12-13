@@ -70,6 +70,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "room.mark_read",
     "room.request_list",
     "room.invite",
+    "room.reset_invites",
     "call.start",
     "call.accept",
     "call.reject",
@@ -741,6 +742,12 @@ pub fn dispatch(session: &Session, request: &str) -> Value {
                     let mut value = serde_json::to_value(&entry).unwrap_or_else(|_| json!({}));
                     if let Some(object) = value.as_object_mut() {
                         object.insert("hidden".into(), json!(hidden));
+                        object.insert(
+                            "can_reset_invites".into(),
+                            json!(
+                                store.can_rotate_room_secret(&entry.room_id, &session.my_public_id)
+                            ),
+                        );
                         // The Rooms list heads each node's rooms with that
                         // node's row. Routing still uses `supernode_id`.
                         object.insert("node_id".into(), json!(node_id));
@@ -1115,6 +1122,18 @@ pub fn dispatch(session: &Session, request: &str) -> Value {
                 Ok(Some(url)) => json!({ "ok": true, "invite_url": url }),
                 Ok(None) => err("the core declined to generate a room invite"),
                 Err(e) => err(format!("room invite generation timed out: {e}")),
+            }
+        }
+        "room.reset_invites" => {
+            let (Some(supernode_id), Some(room_id)) = (
+                arg_str(&parsed, "supernode_id"),
+                arg_str(&parsed, "room_id"),
+            ) else {
+                return err("Resetting room invites requires a room and supernode");
+            };
+            match session.reset_room_invites(supernode_id.to_owned(), room_id.to_owned()) {
+                Ok(()) => json!({ "ok": true }),
+                Err(error) => err(error),
             }
         }
         "room.request_list" => {

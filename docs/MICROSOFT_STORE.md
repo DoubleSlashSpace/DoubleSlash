@@ -101,8 +101,9 @@ update until Partner Center accepts it.
 Certification does not run two-party flows or follow a profile across updates.
 The checks it leaves open (invite activation with the app closed, running, and
 beside a portable install; profile preservation across a Store update and a
-reinstall; media, files and portals from the installed package; and a desktop
-Report flow) are tracked in [backlog.md](../backlog.md#microsoft-store-package-what-certification-did-not-cover).
+reinstall; media, files and portals from the installed package) are tracked in
+[backlog.md](../backlog.md#microsoft-store-package-what-certification-did-not-cover).
+Block is the only person control on both clients. There is no Report action.
 
 References: [MSIX package requirements](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/app-package-requirements),
 [protocol extensions](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/desktop-to-uwp-extensions),

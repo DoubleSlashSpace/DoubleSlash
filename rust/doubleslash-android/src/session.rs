@@ -290,6 +290,21 @@ impl Session {
         self.cmd_tx.try_send(command).is_ok()
     }
 
+    pub(crate) fn reset_room_invites(
+        &self,
+        supernode_id: String,
+        room_id: String,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(doubleslash_client::connection_manager::reset_room_invites(
+                Arc::clone(&self.room_store),
+                Arc::clone(&self.identity),
+                self.cmd_tx.clone(),
+                supernode_id,
+                room_id,
+            ))
+    }
+
     /// Shut the core down and wait for the pump thread to finish.
     pub fn stop(mut self) {
         // Release the camera before anything else: the capture thread holds
@@ -1310,6 +1325,17 @@ fn merge_if_own_rooms(
     }
     if *reply_wanted || merged.sibling_behind {
         sync_own_rooms(room_store, cmd_tx, my_public_id, false);
+    }
+    if merged.changed {
+        // Present the secret a sibling rotated. Until the manager holds that
+        // certificate, a room message can pair the new store token with the
+        // certificate the rotation replaced.
+        for (room_cert, invite_token) in room_store.read().held_secret_rotations() {
+            let _ = cmd_tx.try_send(ConnectionCommand::LearnRoomCredential {
+                room_cert,
+                invite_token,
+            });
+        }
     }
     merged.changed.then_some(merged.removed)
 }

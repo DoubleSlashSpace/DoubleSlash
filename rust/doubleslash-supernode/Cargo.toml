@@ -50,6 +50,7 @@ anyhow = "1"
 socket2 = "0.6"
 thiserror = "1"
 time = { version = "0.3", features = ["std"] }
+tempfile = "3"
 
 # Capability framework
 doubleslash-features = { path = "../doubleslash-features" }
@@ -65,4 +66,3 @@ sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "test-util", "macros"] }
-tempfile = "3"

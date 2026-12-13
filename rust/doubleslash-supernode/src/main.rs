@@ -14,6 +14,7 @@ mod peer_store;
 mod persist;
 mod protocol;
 mod relay;
+mod revocation;
 mod sfu;
 mod signaling;
 mod space;
@@ -257,6 +258,10 @@ struct SupernodeState {
     room_list_dirty: std::sync::atomic::AtomicBool,
     /// Wakes the coalescing task when [`Self::room_list_dirty`] is set.
     room_list_notify: tokio::sync::Notify,
+    /// Text of [`revocation::REVOCATION_FILE`] as last applied, so the poll
+    /// acts and logs only when the operator changes it. `None` until a read
+    /// succeeds.
+    revocation_applied: parking_lot::Mutex<Option<String>>,
 }
 
 /// Highest verified [`space::SignedSpaceRoot`] per `space_id`. `space_id` embeds
@@ -657,25 +662,6 @@ impl SupernodeState {
         }
     }
 
-    /// Local-only room admit: materialize the room if absent and authorize
-    /// `peer` on *this* node. Does **not** cluster-replicate membership —
-    /// cold members admit via Space proof, creator, or the secret the room
-    /// certificate commits to.
-    fn local_allow_room_peer(&self, room_id: &str, room_name: &str, room_type: &str, peer: &str) {
-        let Some(ref sfu) = self.sfu else {
-            return;
-        };
-        let rtype = match room_type {
-            "public" => sfu::RoomType::Public,
-            _ => sfu::RoomType::Private,
-        };
-        let mut s = sfu.write();
-        // creator "" → no implicit creator privileges; access is via the
-        // explicit allow below.
-        s.create_room(Some(room_id), room_name, rtype, "");
-        s.allow_peer(room_id, peer);
-    }
-
     /// Materialize a durable room advertised in a peer's `RoomRoster` so this
     /// member can accept a failed-over join for it. Idempotent — `create_room`
     /// leaves an existing room untouched. Preserves the advertised `creator_id`
@@ -693,20 +679,86 @@ impl SupernodeState {
             .as_ref()
             .filter(|c| c.room_id == desc.room_id && c.verify().is_ok())
         {
-            sfu.write().apply_certificate(cert);
+            self.install_room_certificate(cert);
             return;
         }
         let rtype = match desc.room_type.as_str() {
             "public" => sfu::RoomType::Public,
             _ => sfu::RoomType::Private,
         };
-        sfu.write().create_room_with_policy(
+        let mut sfu = sfu.write();
+        if sfu.requires_rotated_secret(&desc.room_id, &desc.creator_id) {
+            return;
+        }
+        sfu.create_room_with_policy(
             Some(&desc.room_id),
             &desc.room_name,
             rtype,
             &desc.creator_id,
             &desc.invite_policy,
         );
+    }
+
+    fn install_room_certificate(&self, cert: &RoomCertificate) -> sfu::CertApplied {
+        let Some(ref sfu) = self.sfu else {
+            return sfu::CertApplied::Conflict;
+        };
+        let mut rooms = sfu.write();
+        if rooms
+            .get_room(&cert.room_id)
+            .is_some_and(|room| !room.creator_id.is_empty() && !cert.is_owner(&room.creator_id))
+        {
+            return sfu::CertApplied::Conflict;
+        }
+        let rotation = cert.secret_rotation();
+        let changed = if let Some(rotation) = &rotation {
+            match self.record_room_rotation(&mut rooms, rotation.clone()) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    warn!("Could not save room secret rotation: {error}");
+                    return sfu::CertApplied::Stale;
+                }
+            }
+        } else {
+            false
+        };
+        let result = rooms.apply_certificate(cert);
+        drop(rooms);
+        if let Some(rotation) = rotation.filter(|_| changed) {
+            if let Some(link) = self.cluster_link.read().clone() {
+                link.replicate_room_rotation(&rotation);
+            }
+            self.broadcast_sfu_members(&cert.room_id);
+            self.broadcast_room_list();
+        }
+        result
+    }
+
+    fn record_room_rotation(
+        &self,
+        rooms: &mut SFURoomManager,
+        rotation: doubleslash_features::room_cert::RoomSecretRotation,
+    ) -> anyhow::Result<bool> {
+        let room_id = rotation.room_id.clone();
+        let Some(revoked) = rooms.record_rotation(rotation)? else {
+            return Ok(false);
+        };
+        let mut notified = std::collections::HashSet::new();
+        for (peer, device) in revoked {
+            if let Some(relay) = &self.relay {
+                relay.leave_room_endpoint_in(&peer, device, Some(&room_id));
+            }
+            if notified.insert(peer.clone()) {
+                self.send_signed(
+                    &peer,
+                    MessageType::SfuJoinResult,
+                    json!({
+                        "room_id": room_id, "accepted": false, "reason": "room_secret_rotated",
+                    }),
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// Verify + store a signed Space root (highest epoch per space), and — if it
@@ -725,8 +777,8 @@ impl SupernodeState {
     }
 
     /// Create or confirm `room_id` from the owner-signed certificate a member
-    /// carried in `payload` (`room_cert`). Returns the certificate when it
-    /// verifies, names this room and now describes it.
+    /// carried in `payload` (`room_cert`). Returns the installation outcome
+    /// when the certificate verifies and names this room.
     ///
     /// This is how any member, not only the owner, brings back a room this
     /// node has forgotten. The node's creation policy still applies to a room
@@ -735,7 +787,7 @@ impl SupernodeState {
         &self,
         room_id: &str,
         payload: &serde_json::Value,
-    ) -> Option<RoomCertificate> {
+    ) -> Option<sfu::CertApplied> {
         let sfu = self.sfu.as_ref()?;
         let cert = payload
             .get("room_cert")
@@ -756,16 +808,7 @@ impl SupernodeState {
                 return None;
             }
         }
-        match sfu.write().apply_certificate(&cert) {
-            sfu::CertApplied::Conflict => {
-                warn!(
-                    "Room {} belongs to another owner; ignored a certificate for it",
-                    &room_id[..12.min(room_id.len())]
-                );
-                None
-            }
-            _ => Some(cert),
-        }
+        Some(self.install_room_certificate(&cert))
     }
 
     /// Admit `sender` to `room_id` with the `invite_token` in `payload`: the
@@ -830,6 +873,13 @@ impl SupernodeState {
         if !proof.verify_against(&root) {
             return false;
         }
+        let Some(ref sfu) = self.sfu else {
+            return false;
+        };
+        let mut sfu = sfu.write();
+        if sfu.blocks_space_admission(room_id, &proof.node.owner_pub, &proof.node.name) {
+            return false;
+        }
 
         // The proof shows the room provably exists in the signed Space, so
         // **materialize** it from the proven node if absent (§5.1: a proof is an
@@ -841,7 +891,7 @@ impl SupernodeState {
         } else {
             "public"
         };
-        if let Some(ref sfu) = self.sfu {
+        {
             let rt = if rtype == "private" {
                 sfu::RoomType::Private
             } else {
@@ -851,8 +901,7 @@ impl SupernodeState {
             // materialized room (§7 "proven SpaceNode" resolution). It is first
             // created with an empty `creator_id`; the adopt step below binds it
             // to the proven Space owner.
-            let mut s = sfu.write();
-            s.create_room_with_policy(
+            sfu.create_room_with_policy(
                 Some(room_id),
                 &proof.node.name,
                 rt,
@@ -865,7 +914,7 @@ impl SupernodeState {
             // adopting it as `creator_id` restores owner minting + self-admit
             // for a room re-materialized after a restart/idle-GC — the durable
             // replacement for the deferred Layer 2 node-key capability path.
-            if s.adopt_creator_if_empty(room_id, &proof.node.owner_pub) {
+            if sfu.adopt_creator_if_empty(room_id, &proof.node.owner_pub) {
                 info!(
                     "[space] room {} adopted proven owner {} as creator",
                     &room_id[..12.min(room_id.len())],
@@ -890,8 +939,7 @@ impl SupernodeState {
             // token path, which can now validate against the just-materialized room.
             return false;
         }
-        self.local_allow_room_peer(room_id, &proof.node.name, rtype, sender);
-        true
+        sfu.allow_peer(room_id, sender)
     }
 
     /// Broadcast a client-authorization grant to cluster peers so any member
@@ -941,6 +989,17 @@ impl SupernodeState {
         access_policy: &str,
     ) {
         let identity_pub = crate::crypto::normalize_public_id(identity_pub);
+        // A peer revoked or blocked here stays out, whatever a sibling trusts:
+        // siblings re-send PeerAuth on every roster cycle, and admitting it to
+        // the relay below would undo the revocation within seconds.
+        if self
+            .peer_store
+            .read()
+            .get_peer(&identity_pub)
+            .is_some_and(|p| p.revoked || p.blocked)
+        {
+            return;
+        }
         // A sibling has already put this peer through the same gate. Record
         // it here before the relay decision below so they are admitted as a
         // full peer rather than a portal-only guest. Absence of a grant
@@ -1083,12 +1142,17 @@ impl SupernodeState {
     /// * **Open mode + explicit room-guest marker** → requires guest TOS accept.
     /// * **tos / ad / code** → always consult the controller (including direct invite).
     fn check_peer_access(&self, peer_id: &str) -> bool {
+        if self
+            .peer_store
+            .read()
+            .get_peer(peer_id)
+            .is_some_and(|p| p.revoked || p.blocked)
+        {
+            return false;
+        }
         let mode = self.access_controller.mode_name();
         if mode == "open" {
             if let Some(p) = self.peer_store.read().get_peer(peer_id) {
-                if p.revoked || p.blocked {
-                    return false;
-                }
                 // Room-invite guests still need the open-mode TOS portal.
                 if p.transcript_hash == ROOM_GUEST_TRANSCRIPT_MARKER {
                     return self.access_controller.check_access(peer_id);
@@ -1367,6 +1431,15 @@ impl SupernodeState {
     /// in `RelayGranted` so the client knows to route straight to the gate.
     fn issue_ticket(&self, peer_pub: &str, portal_only: bool) {
         let Some(ref relay) = self.relay else { return };
+        // Not even a portal-only ticket for a revoked or blocked peer.
+        if self
+            .peer_store
+            .read()
+            .get_peer(peer_pub)
+            .is_some_and(|p| p.revoked || p.blocked)
+        {
+            return;
+        }
 
         let external = self.config.external_host.as_deref().unwrap_or("0.0.0.0");
         if external == "0.0.0.0" {
@@ -1468,13 +1541,57 @@ impl SupernodeState {
         self.replay_endpoint_updates(identity_pub);
     }
 
-    /// Revoke a peer's relay access.
+    /// Re-read the operator's revocation list and apply what changed.
     ///
-    /// UNREACHABLE: nothing calls this, so `PeerRecord::revoked` can never
-    /// become true at runtime even though trust checks all honour it
-    /// (`is_trusted`, `active_peers`). Revocation is unimplemented, not
-    /// dead — wire this to an operator/admin command rather than deleting it.
-    #[expect(dead_code, reason = "revocation entry point is not wired up yet")]
+    /// Called on every [`revocation::REVOCATION_POLL`] tick. Nothing happens
+    /// while the file text is unchanged. A read error keeps the current
+    /// revocations: failing to read the list must not restore anyone.
+    fn reload_revocations(&self) {
+        let text = match revocation::read(&self.config.data_dir) {
+            Ok(text) => text,
+            Err(e) => {
+                warn!(
+                    "Cannot read {}: {e}; keeping current revocations",
+                    revocation::REVOCATION_FILE
+                );
+                return;
+            }
+        };
+        {
+            let mut applied = self.revocation_applied.lock();
+            if applied.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            *applied = Some(text.clone());
+        }
+        let list = revocation::parse(&text);
+        warn_invalid_revocation_lines(&list);
+        let change = {
+            let mut store = self.peer_store.write();
+            let change = store.apply_revocation_list(list.ids);
+            if change.dirty {
+                if let Err(e) = store.save() {
+                    warn!("Failed to save peers.json after applying revocations: {e}");
+                }
+            }
+            change
+        };
+        for id in &change.revoked {
+            self.on_peer_revoked(id);
+        }
+        for id in &change.restored {
+            info!("Revocation lifted for {}", &id[..12.min(id.len())]);
+            // A restored peer still connected gets its tickets and room list
+            // now; one that is not is admitted on its next connect.
+            if self.signaling_peer_connected(id) {
+                self.on_peer_trusted(id);
+            }
+        }
+    }
+
+    /// Cut off a peer the operator has revoked: close its relay connections,
+    /// stop renewing its ticket, take it out of every SFU room (so remaining
+    /// members see it leave and the room key rotates past it), and tell it.
     fn on_peer_revoked(&self, identity_pub: &str) {
         info!(
             "Trust revoked for {}",
@@ -1483,15 +1600,41 @@ impl SupernodeState {
         if let Some(ref relay) = self.relay {
             relay.revoke_peer(identity_pub);
         }
-        self.ticket_expiry.write().remove(identity_pub);
-        if let Some(ref sfu) = self.sfu {
-            sfu.write().remove_peer_from_all(identity_pub);
+        {
+            let mut expiry = self.ticket_expiry.write();
+            expiry.remove(identity_pub);
+            expiry.remove(identity_pub.trim_end_matches('='));
         }
+        self.remove_peer_from_sfu_rooms(identity_pub);
         self.send_signed(
             identity_pub,
             MessageType::RelayRevoke,
             json!({"reason": "trust_revoked"}),
         );
+    }
+
+    /// Take `identity_pub` out of every SFU room and tell the members left.
+    fn remove_peer_from_sfu_rooms(&self, identity_pub: &str) {
+        let Some(ref sfu) = self.sfu else { return };
+        let left_rooms = sfu.write().remove_peer_from_all(identity_pub);
+        if left_rooms.is_empty() {
+            return;
+        }
+        for (room_id, members) in &left_rooms {
+            // Notify remaining members
+            for member in members {
+                self.send_signed(
+                    member,
+                    MessageType::SfuPeerLeft,
+                    json!({"peer_id": identity_pub, "room_id": room_id}),
+                );
+            }
+            // Reannounce the key roster so text-only subscribers also
+            // drop the departed peer and the keyer rotates.
+            self.broadcast_sfu_members(room_id);
+        }
+        // Broadcast updated room list (participant counts changed)
+        self.broadcast_room_list();
     }
 
     /// Note that the room set changed; a broadcast will follow shortly.
@@ -2018,7 +2161,20 @@ const REPLICATED_DIRECT_INVITE_MARKER: &str = "replicated-direct-invite";
 
 /// True when the peer-store transcript marks a **direct supernode invite**.
 fn is_direct_invite_transcript(transcript_hash: &str) -> bool {
-    !transcript_hash.is_empty() && transcript_hash != ROOM_GUEST_TRANSCRIPT_MARKER
+    !transcript_hash.is_empty()
+        && transcript_hash != ROOM_GUEST_TRANSCRIPT_MARKER
+        && transcript_hash != peer_store::REVOKED_PLACEHOLDER_MARKER
+}
+
+/// Log lines of the revocation file that are not public ids. They are
+/// ignored, which the operator should know: a typo leaves a peer trusted.
+fn warn_invalid_revocation_lines(list: &revocation::RevocationList) {
+    for line in &list.invalid {
+        warn!(
+            "{}: ignoring a line that is not a public id: {line:?}",
+            revocation::REVOCATION_FILE
+        );
+    }
 }
 
 /// Re-pad an un-padded base64url identifier (as produced by the relay's
@@ -2572,7 +2728,7 @@ impl SignalingHandler for SupernodeHandler {
             MessageType::SfuUnsubscribe => {
                 self.handle_sfu_unsubscribe(&msg);
             }
-            MessageType::SfuRoomCreate => {
+            MessageType::SfuRoomCreate | MessageType::SfuRoomSecretRotate => {
                 self.handle_sfu_room_create(&msg);
             }
             MessageType::SfuRoomInvite => {
@@ -2765,27 +2921,7 @@ impl SignalingHandler for SupernodeHandler {
         self.state.features.clear_peer_quotas(identity_pub);
         self.state.features.clear_peer_outbound_quotas(identity_pub);
 
-        // Remove from SFU rooms
-        if let Some(ref sfu) = self.state.sfu {
-            let left_rooms = sfu.write().remove_peer_from_all(identity_pub);
-            if !left_rooms.is_empty() {
-                for (room_id, members) in &left_rooms {
-                    // Notify remaining members
-                    for member in members {
-                        self.state.send_signed(
-                            member,
-                            MessageType::SfuPeerLeft,
-                            json!({"peer_id": identity_pub, "room_id": room_id}),
-                        );
-                    }
-                    // Reannounce the key roster so text-only subscribers also
-                    // drop the departed peer and the keyer rotates.
-                    self.state.broadcast_sfu_members(room_id);
-                }
-                // Broadcast updated room list (participant counts changed)
-                self.state.broadcast_room_list();
-            }
-        }
+        self.state.remove_peer_from_sfu_rooms(identity_pub);
     }
 
     fn on_endpoint_disconnected(
@@ -2814,6 +2950,26 @@ impl SupernodeHandler {
         match hs.process_init(&msg.payload) {
             Ok((accept_payload, _session_key, joiner_pub)) => {
                 drop(hs);
+                // The node's reusable invite stays valid for everyone who
+                // holds it, so a revoked peer must not re-enter through it.
+                if self
+                    .state
+                    .peer_store
+                    .read()
+                    .get_peer(&joiner_pub)
+                    .is_some_and(|p| p.revoked || p.blocked)
+                {
+                    warn!(
+                        "Refusing invite handshake from revoked peer {}",
+                        &joiner_pub[..12.min(joiner_pub.len())]
+                    );
+                    self.state.send_signed(
+                        &msg.sender,
+                        MessageType::InviteHandshakeReject,
+                        json!({"reason": "revoked"}),
+                    );
+                    return;
+                }
 
                 // Add to peer store
                 let joiner_peer_id = msg
@@ -3001,30 +3157,40 @@ impl SupernodeHandler {
             .and_then(|v| v.as_str())
             .unwrap_or(sfu::DEFAULT_ROOM_ID);
 
-        // Proof-based admission (coexist): if the join carries a valid Space
-        // proof (+ grant for private nodes), authorize + materialize the room
-        // before the ACL check below. A no-op when absent → legacy ACL applies.
-        self.state
-            .try_space_admission(&msg.sender, room_id, &msg.payload);
-
         // A member's copy of the room certificate brings back a room this
         // node forgot; the invite token, checked against that certificate's
         // commitment or this node's minted tokens, admits to a private one.
-        self.state.apply_carried_room_cert(room_id, &msg.payload);
+        let certificate = self.state.apply_carried_room_cert(room_id, &msg.payload);
+        self.state
+            .try_space_admission(&msg.sender, room_id, &msg.payload);
         self.state
             .admit_carried_token(&msg.sender, room_id, &msg.payload);
 
-        let (ok, members) = if msg.source_device.is_some() {
-            sfu.write()
-                .join_room_endpoint(&msg.sender, msg.source_device, room_id)
-        } else {
-            sfu.write().join_room(&msg.sender, room_id)
+        let (ok, members) = {
+            let mut rooms = sfu.write();
+            let result = if msg.source_device.is_some() {
+                rooms.join_room_endpoint(&msg.sender, msg.source_device, room_id)
+            } else {
+                rooms.join_room(&msg.sender, room_id)
+            };
+            if let Some(relay) = self.state.relay.as_ref().filter(|_| result.0) {
+                if msg.source_device.is_some() {
+                    relay.join_room_endpoint(&msg.sender, msg.source_device, room_id);
+                } else {
+                    relay.join_room(&msg.sender, room_id);
+                }
+            }
+            result
         };
         if !ok {
             // Machine-readable reason for the client; detail stays in logs only.
             let (reason, detail) = {
                 let s = sfu.read();
-                let reason = s.classify_join_denial(&msg.sender, room_id);
+                let reason = if certificate == Some(sfu::CertApplied::Stale) {
+                    "room_secret_rotated"
+                } else {
+                    s.classify_join_denial(&msg.sender, room_id)
+                };
                 let detail = match s.get_room(room_id) {
                     None => String::new(),
                     Some(r) => format!(
@@ -3059,15 +3225,6 @@ impl SupernodeHandler {
                 }),
             );
             return;
-        }
-
-        // Join relay room too
-        if let Some(ref relay) = self.state.relay {
-            if msg.source_device.is_some() {
-                relay.join_room_endpoint(&msg.sender, msg.source_device, room_id);
-            } else {
-                relay.join_room(&msg.sender, room_id);
-            }
         }
 
         // Send member list to joiner. Include `chat_members` (participants +
@@ -3618,6 +3775,12 @@ impl SupernodeHandler {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let rotating = msg.msg_type == MessageType::SfuRoomSecretRotate;
+        let response_type = if rotating {
+            MessageType::SfuRoomSecretRotated
+        } else {
+            MessageType::SfuRoomCreated
+        };
 
         let deny = |reason: &str| {
             warn!(
@@ -3629,16 +3792,27 @@ impl SupernodeHandler {
             self.state.signaling.send_signed_reply(
                 &self.state.identity,
                 msg,
-                MessageType::SfuRoomCreated,
+                response_type,
                 json!({
                     "room_id": requested_id.unwrap_or(""),
                     "room_name": room_name,
                     "room_type": room_type,
                     "denied": true,
                     "reason": reason,
+                    "room_rotation": cert.as_ref().map(|c| c.rotation_signature.as_str()),
                 }),
             );
         };
+        if rotating
+            && !cert.as_ref().is_some_and(|cert| {
+                cert.is_owner(&msg.sender)
+                    && cert.secret_rotation().is_some()
+                    && self.state.room_access_denial(&msg.sender).is_none()
+            })
+        {
+            deny("rotation_not_authorized");
+            return;
+        }
 
         let target = match resolve_room_create(
             &msg.sender,
@@ -3674,14 +3848,24 @@ impl SupernodeHandler {
         }
 
         if let Some(ref cert) = cert {
-            if sfu.write().apply_certificate(cert) == sfu::CertApplied::Conflict {
-                warn!(
-                    "Room {} belongs to another owner; ignored a certificate for it",
-                    &resolved_id[..12.min(resolved_id.len())]
-                );
+            match self.state.install_room_certificate(cert) {
+                sfu::CertApplied::Conflict => {
+                    deny("certificate_conflict");
+                    return;
+                }
+                sfu::CertApplied::Stale => {
+                    deny("room_secret_rotated");
+                    return;
+                }
+                _ => {}
             }
         } else if !exists {
-            sfu.write().create_room_with_policy(
+            let mut sfu = sfu.write();
+            if sfu.requires_rotated_secret(&resolved_id, &msg.sender) {
+                deny("room_secret_rotated");
+                return;
+            }
+            sfu.create_room_with_policy(
                 Some(&resolved_id),
                 room_name,
                 room_type,
@@ -3730,12 +3914,14 @@ impl SupernodeHandler {
         self.state.signaling.send_signed_reply(
             &self.state.identity,
             msg,
-            MessageType::SfuRoomCreated,
+            response_type,
             json!({
                 "room_id": room_id_out,
                 "room_name": room_name_out,
                 "room_type": room_type_out,
                 "invite_token": invite_token,
+                "denied": false,
+                "room_rotation": cert.as_ref().map(|c| c.rotation_signature.as_str()),
             }),
         );
         // Do not broadcast here: the room is still empty (no voice join yet).
@@ -3780,10 +3966,8 @@ impl SupernodeHandler {
         // to the invite token or already-allowed re-entry on this node. A
         // carried certificate first brings back a room this node forgot.
         let has_proof = msg.payload.get("space_proof").is_some();
-        let has_cert = self
-            .state
-            .apply_carried_room_cert(room_id, &msg.payload)
-            .is_some();
+        let certificate = self.state.apply_carried_room_cert(room_id, &msg.payload);
+        let has_cert = certificate.is_some();
         let room_exists = sfu.read().get_room(room_id).is_some();
         // Re-entry: a peer previously admitted on *this* node is still in its
         // local `allowed` set. The single-use invite token is consumed on first
@@ -3837,7 +4021,11 @@ impl SupernodeHandler {
                 json!({
                     "room_id": room_id,
                     "accepted": false,
-                    "reason": "room_absent",
+                    "reason": if certificate == Some(sfu::CertApplied::Stale) {
+                        "room_secret_rotated"
+                    } else {
+                        "room_absent"
+                    },
                 }),
             );
             return;
@@ -3852,7 +4040,13 @@ impl SupernodeHandler {
                 "room_type": rtype,
                 "member_count": count,
                 "room_cert": cert,
-                "reason": if valid { "" } else { "invalid_token" },
+                "reason": if valid {
+                    ""
+                } else if certificate == Some(sfu::CertApplied::Stale) {
+                    "room_secret_rotated"
+                } else {
+                    "invalid_token"
+                },
             }),
         );
 
@@ -4007,7 +4201,29 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Load peer store
-    let peer_store = PeerStore::new(&config.data_dir.join("peers.json"));
+    let mut peer_store = PeerStore::new(&config.data_dir.join("peers.json"));
+    // Apply the operator's revocation list before any peer is admitted. An
+    // unreadable file keeps the revoked flags saved in peers.json.
+    let revocation_applied = match revocation::read(&config.data_dir) {
+        Ok(text) => {
+            let list = revocation::parse(&text);
+            warn_invalid_revocation_lines(&list);
+            let change = peer_store.apply_revocation_list(list.ids);
+            if change.dirty {
+                if let Err(e) = peer_store.save() {
+                    warn!("Failed to save peers.json after applying revocations: {e}");
+                }
+            }
+            Some(text)
+        }
+        Err(e) => {
+            warn!(
+                "Cannot read {}: {e}; keeping saved revocations",
+                revocation::REVOCATION_FILE
+            );
+            None
+        }
+    };
     info!("Loaded {} trusted peers", peer_store.trusted_count());
 
     // Initialize access controller
@@ -4060,7 +4276,7 @@ async fn main() -> anyhow::Result<()> {
     // SFU room manager
     let sfu = if config.sfu_enabled {
         info!("SFU enabled — rooms are ephemeral (peer-owned definitions, idle GC)");
-        Some(RwLock::new(SFURoomManager::new()))
+        Some(RwLock::new(SFURoomManager::open(&config.data_dir)?))
     } else {
         None
     };
@@ -4127,6 +4343,7 @@ async fn main() -> anyhow::Result<()> {
             space_roots: RwLock::new(SpaceRootStore::default()),
             room_list_dirty: std::sync::atomic::AtomicBool::new(false),
             room_list_notify: tokio::sync::Notify::new(),
+            revocation_applied: parking_lot::Mutex::new(revocation_applied),
         });
 
     // Bring up the intra-cluster link when clustering is enabled and this node
@@ -4258,6 +4475,40 @@ async fn main() -> anyhow::Result<()> {
             on_peer_auth,
             on_space_root,
         );
+        let rotation_load = weak.clone();
+        let rotation_apply = weak.clone();
+        link.set_room_rotation_sync(cluster_link::RoomRotationSync {
+            load: Arc::new(move || {
+                rotation_load
+                    .upgrade()
+                    .and_then(|state| state.sfu.as_ref().map(|sfu| sfu.read().secret_rotations()))
+                    .unwrap_or_default()
+            }),
+            apply: Arc::new(move |rotation| {
+                if !rotation.verify() {
+                    return;
+                }
+                let Some(state) = rotation_apply.upgrade() else {
+                    return;
+                };
+                let Some(ref sfu) = state.sfu else {
+                    return;
+                };
+                let room_id = rotation.room_id.clone();
+                let result = state.record_room_rotation(&mut sfu.write(), rotation.clone());
+                match result {
+                    Ok(true) => {
+                        if let Some(link) = state.cluster_link.read().clone() {
+                            link.replicate_room_rotation(&rotation);
+                        }
+                        state.broadcast_sfu_members(&room_id);
+                        state.broadcast_room_list();
+                    }
+                    Ok(false) => {}
+                    Err(error) => warn!("Could not save clustered room secret rotation: {error}"),
+                }
+            }),
+        });
         match link
             .start(
                 local_rooms,
@@ -4501,6 +4752,17 @@ async fn main() -> anyhow::Result<()> {
             {
                 state_rooms.broadcast_room_list_now();
             }
+        }
+    });
+
+    // Operator revocations: re-read the list so a revoke needs no restart.
+    let state_revocation = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(revocation::REVOCATION_POLL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            state_revocation.reload_revocations();
         }
     });
 

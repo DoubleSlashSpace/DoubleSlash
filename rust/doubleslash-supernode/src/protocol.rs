@@ -202,6 +202,10 @@ pub enum MessageType {
     SfuRoomCreate,
     #[serde(rename = "sfu_room_created")]
     SfuRoomCreated,
+    #[serde(rename = "sfu_room_secret_rotate")]
+    SfuRoomSecretRotate,
+    #[serde(rename = "sfu_room_secret_rotated")]
+    SfuRoomSecretRotated,
     #[serde(rename = "sfu_room_invite")]
     SfuRoomInvite,
     #[serde(rename = "sfu_room_invite_result")]

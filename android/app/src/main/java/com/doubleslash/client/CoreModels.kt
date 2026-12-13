@@ -100,6 +100,7 @@ data class Room(
     @SerialName("room_type") val roomType: String = "",
     @SerialName("supernode_id") val supernodeId: String = "",
     @SerialName("is_creator") val isCreator: Boolean = false,
+    @SerialName("can_reset_invites") val canResetInvites: Boolean = false,
     /**
      * Single-use admission token for a private room.
      *

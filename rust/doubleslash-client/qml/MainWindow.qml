@@ -2230,6 +2230,9 @@ ApplicationWindow {
         function onRoomDeleted(supernodeId, roomId) {
             root.forgetRoomRow(supernodeId, roomId)
         }
+        function onRoomInvitesReset(error) {
+            confirmRemoveDialog.showResetResult(error)
+        }
         function onRoomCreated(supernodeId, roomId, roomName, roomType, inviteToken) {
             roomPanel.switchToRoom(roomName, roomId, supernodeId)
             backend.joinRoomWithVoice(supernodeId, roomId)
@@ -2496,7 +2499,7 @@ ApplicationWindow {
     // including Escape, does nothing; only a footer button runs the action.
     Dialog {
         id: confirmRemoveDialog
-        title: qsTr("Are you sure?")
+        title: kind === "resetResult" ? qsTr("Reset room invites") : qsTr("Are you sure?")
         modal: true
         anchors.centerIn: parent
         closePolicy: Dialog.CloseOnEscape
@@ -2539,6 +2542,20 @@ ApplicationWindow {
             open()
         }
 
+        function askResetInvites(sid, rid) {
+            kind = "resetInvites"
+            supernodeId = sid
+            roomId = rid
+            body = qsTr("Existing invite links will stop working. Everyone else will lose access to chat and voice. Send new invites to the people you want to let back in.")
+            open()
+        }
+
+        function showResetResult(error) {
+            kind = "resetResult"
+            body = error || qsTr("Room invites reset. Copy a new invite to let people back in.")
+            open()
+        }
+
         function applyRemoval() {
             if (kind === "peer" && peerId !== "")
                 backend.removePeer(peerId)
@@ -2546,6 +2563,12 @@ ApplicationWindow {
                 backend.removeRoom(supernodeId, roomId)
             else if (kind === "delete" && supernodeId !== "" && roomId !== "")
                 backend.deleteRoom(supernodeId, roomId, false)
+            else if (kind === "resetInvites") {
+                kind = ""
+                close()
+                backend.resetRoomInvites(supernodeId, roomId)
+                return
+            }
             kind = ""
             close()
         }
@@ -2607,7 +2630,7 @@ ApplicationWindow {
                 Item { Layout.fillWidth: true }
 
                 StyledButton {
-                    text: qsTr("Cancel")
+                    text: confirmRemoveDialog.kind === "resetResult" ? qsTr("Close") : qsTr("Cancel")
                     onClicked: confirmRemoveDialog.close()
                 }
 
@@ -2619,11 +2642,13 @@ ApplicationWindow {
                 }
 
                 StyledButton {
+                    visible: confirmRemoveDialog.kind !== "resetResult"
                     text: confirmRemoveDialog.kind === "hide"
                         ? qsTr("Hide")
                         : (confirmRemoveDialog.kind === "delete"
                             ? qsTr("Only the room")
-                            : qsTr("Remove"))
+                            : (confirmRemoveDialog.kind === "resetInvites"
+                                ? qsTr("Reset invites") : qsTr("Remove")))
                     danger: true
                     onClicked: confirmRemoveDialog.applyRemoval()
                 }
@@ -3031,6 +3056,7 @@ ApplicationWindow {
                         property string targetRoomId: ""
                         property string targetRoomName: ""
                         property bool targetCanRemove: false
+                        property bool targetCanResetInvites: false
                         property bool targetHidden: false
                         property var targetRooms: []
                         readonly property string targetKey: targetSupernodeId + ":" + targetRoomId
@@ -3216,6 +3242,16 @@ ApplicationWindow {
                                     roomContextMenu.targetRoomId,
                                     qsTr("This hides %1 from your list on this device. The room stays on the supernode. If you are in its voice, that call ends. Show hidden brings it back.").arg(name))
                             }
+                        }
+                        MenuItem {
+                            text: qsTr("Reset Room Invites…")
+                            icon.source: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/invite.svg")
+                            visible: roomContextMenu.targetCanResetInvites
+                            height: visible ? implicitHeight : 0
+                            enabled: !roomContextMenu.targetHidden
+                            onTriggered: confirmRemoveDialog.askResetInvites(
+                                roomContextMenu.targetSupernodeId,
+                                roomContextMenu.targetRoomId)
                         }
                         MenuItem {
                             text: qsTr("Remove Room")
@@ -3602,6 +3638,7 @@ ApplicationWindow {
                                                         roomContextMenu.targetRoomId = row.room_id
                                                         roomContextMenu.targetRoomName = roomDelegate.roomName
                                                         roomContextMenu.targetCanRemove = roomDelegate.canRemove
+                                                        roomContextMenu.targetCanResetInvites = backend.canResetRoomInvites(row.room_id)
                                                         roomContextMenu.targetHidden = row.hidden === true
                                                         roomContextMenu.targetRooms = roomGroup.rooms
                                                         roomContextMenu.targetAlerts = root.roomAlertsEnabled(row.room_id)

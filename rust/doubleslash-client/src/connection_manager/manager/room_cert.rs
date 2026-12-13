@@ -15,11 +15,19 @@
 use std::collections::BTreeMap;
 
 use doubleslash_features::RoomCertificate;
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
 use tracing::{debug, info};
 
 use super::super::events::ConnectionEvent;
 use super::ConnectionManager;
+use crate::protocol::{MessageType, SignalingMessage};
+
+pub(super) struct PendingRoomRotation {
+    node: String,
+    signature: String,
+    reply: oneshot::Sender<Result<(), String>>,
+}
 
 /// A room's certificate with the secret it commits to, when this client
 /// knows it. Public rooms, and private rooms admitted by Space grant, have no
@@ -36,6 +44,75 @@ fn new_room_secret() -> String {
 }
 
 impl ConnectionManager {
+    pub(super) async fn publish_room_secret_rotation(
+        &mut self,
+        supernode_id: &str,
+        cert: RoomCertificate,
+        secret: &str,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        self.pending_room_rotations
+            .retain(|_, pending| !pending.reply.is_closed());
+        if !cert.is_owner(&self.identity.public_id())
+            || cert.secret_rotation().is_none()
+            || !cert.admits_secret(secret)
+            || (!self.learn_room_cert(cert.clone(), secret)
+                && !self
+                    .room_creds
+                    .get(&cert.room_id)
+                    .is_some_and(|held| held.cert == cert))
+        {
+            let _ = reply.send(Err("This room has a newer certificate".into()));
+            return;
+        }
+        let node = self.live_room_route(supernode_id);
+        let mut msg =
+            SignalingMessage::new(MessageType::SfuRoomSecretRotate, self.identity.public_id());
+        msg.target = Some(node.clone());
+        msg.payload.insert("room_id".into(), json!(cert.room_id));
+        msg.payload
+            .insert("room_name".into(), json!(cert.room_name));
+        msg.payload
+            .insert("room_type".into(), json!(cert.room_type));
+        msg.payload.insert("room_cert".into(), cert.to_value());
+        if !self.dispatch_outbound(msg).await {
+            let _ = reply.send(Err("Could not reach the supernode".into()));
+            return;
+        }
+        self.pending_room_rotations.insert(
+            cert.room_id,
+            PendingRoomRotation {
+                node,
+                signature: cert.rotation_signature,
+                reply,
+            },
+        );
+    }
+
+    pub(super) fn confirm_room_secret_rotation(&mut self, msg: &SignalingMessage) {
+        let Some(room_id) = msg.payload.get("room_id").and_then(Value::as_str) else {
+            return;
+        };
+        let matches = self
+            .pending_room_rotations
+            .get(room_id)
+            .is_some_and(|pending| {
+                Self::same_node(&pending.node, &msg.sender)
+                    && msg.payload.get("room_rotation").and_then(Value::as_str)
+                        == Some(&pending.signature)
+            });
+        if matches {
+            if let Some(pending) = self.pending_room_rotations.remove(room_id) {
+                let result = if msg.payload.get("denied").and_then(Value::as_bool) == Some(false) {
+                    Ok(())
+                } else {
+                    Err("The supernode declined the new room secret".into())
+                };
+                let _ = pending.reply.send(result);
+            }
+        }
+    }
+
     /// Hold `cert` for its room, with `secret` when the certificate commits to
     /// it. A certificate that does not verify, or is not newer than the one
     /// held from the same owner, is ignored. Returns whether `cert` is now
@@ -112,7 +189,10 @@ impl ConnectionManager {
             .get("invite_token")
             .and_then(Value::as_str)
             .is_some_and(|t| !t.is_empty());
-        if with_secret && !has_token && !held.secret.is_empty() {
+        if with_secret
+            && !held.secret.is_empty()
+            && (!has_token || held.cert.secret_rotation().is_some())
+        {
             payload.insert(
                 "invite_token".to_owned(),
                 Value::String(held.secret.clone()),
@@ -473,5 +553,197 @@ mod tests {
             RoomCertificate::from_json_verified(&parsed.room_cert),
             Some(cert)
         );
+    }
+
+    fn rotation_reply(
+        node: &Identity,
+        room_id: &str,
+        rotation: &str,
+        denied: bool,
+    ) -> SignalingMessage {
+        let mut msg = SignalingMessage::new(MessageType::SfuRoomSecretRotated, node.public_id());
+        msg.payload
+            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        msg.payload.insert(
+            "room_rotation".to_owned(),
+            Value::String(rotation.to_owned()),
+        );
+        msg.payload.insert("denied".to_owned(), Value::Bool(denied));
+        sign(node, &mut msg);
+        msg
+    }
+
+    fn join_denial(node: &Identity, room_id: &str, reason: &str) -> SignalingMessage {
+        let mut msg = SignalingMessage::new(MessageType::SfuJoinResult, node.public_id());
+        msg.payload
+            .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        msg.payload
+            .insert("accepted".to_owned(), Value::Bool(false));
+        msg.payload
+            .insert("reason".to_owned(), Value::String(reason.to_owned()));
+        sign(node, &mut msg);
+        msg
+    }
+
+    /// Publishing sends the new certificate and not the secret. The reply is
+    /// accepted only when it carries this rotation's signature.
+    #[tokio::test]
+    async fn publishing_a_rotation_sends_the_certificate_and_waits_for_its_signature() {
+        let mut c = client();
+        let node = c.node.public_id();
+        let cert = owners_cert(&c.identity, "Den", "old-secret")
+            .rotated("new-secret", 1_700_000_000, |b| c.identity.sign(b))
+            .expect("rotation");
+        let (tx, mut rx) = oneshot::channel();
+        c.manager
+            .publish_room_secret_rotation(&node, cert.clone(), "new-secret", tx)
+            .await;
+        let out = sent(&mut c);
+        let msg = out
+            .iter()
+            .find(|m| m.msg_type == MessageType::SfuRoomSecretRotate)
+            .expect("SfuRoomSecretRotate");
+        let wire = RoomCertificate::from_value_verified(&msg.payload["room_cert"])
+            .expect("certificate verifies");
+        assert_eq!(wire, cert);
+        assert!(wire.admits_secret("new-secret"));
+        let raw = serde_json::to_string(&msg.payload).unwrap();
+        assert!(!raw.contains("new-secret"));
+        assert!(!raw.contains("old-secret"));
+
+        c.manager
+            .handle_inbound_from_supernode(
+                node.clone(),
+                rotation_reply(&c.node, &cert.room_id, "not-this-rotation", false),
+            )
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a reply for a different rotation stays pending"
+        );
+
+        c.manager
+            .handle_inbound_from_supernode(
+                node.clone(),
+                rotation_reply(&c.node, &cert.room_id, &cert.rotation_signature, false),
+            )
+            .await;
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+
+        let _ = sent(&mut c);
+        c.manager.send_room_join(&node, &cert.room_id).await;
+        let join = sent(&mut c)
+            .into_iter()
+            .find(|m| m.msg_type == MessageType::SfuJoin)
+            .expect("SfuJoin");
+        assert_eq!(join.payload["invite_token"], "new-secret");
+        assert_eq!(
+            RoomCertificate::from_value_verified(&join.payload["room_cert"]).as_ref(),
+            Some(&cert)
+        );
+
+        let again = cert
+            .rotated("third-secret", 1_700_000_100, |b| c.identity.sign(b))
+            .expect("second rotation");
+        let (tx, mut rx) = oneshot::channel();
+        c.manager
+            .publish_room_secret_rotation(&node, again.clone(), "third-secret", tx)
+            .await;
+        c.manager
+            .handle_inbound_from_supernode(
+                node,
+                rotation_reply(&c.node, &again.room_id, &again.rotation_signature, true),
+            )
+            .await;
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+
+    /// A kick from one cluster member drops the subscription recorded under
+    /// another. An ordinary denial does not.
+    #[tokio::test]
+    async fn a_rotated_secret_rejection_drops_every_node_subscription() {
+        let mut c = client();
+        let node = c.node.public_id();
+        let room = owners_cert(&c.identity, "Den", "sec").room_id;
+        let other = "sibling-node";
+        let elsewhere = "other-room";
+        for key in [
+            format!("{other}:{room}"),
+            format!("{node}:{room}"),
+            format!("{other}:{elsewhere}"),
+            "nocolon".to_owned(),
+        ] {
+            c.manager.chat_active_rooms.insert(key.clone());
+            c.manager.pending_private_room_subscribes.insert(key);
+        }
+        c.manager.pending_room_join_retries.insert(
+            (other.to_owned(), room.clone()),
+            super::super::PendingRoomJoinRetry {
+                last_sent: std::time::Instant::now(),
+                attempts: 1,
+            },
+        );
+        c.manager.pending_room_join_retries.insert(
+            (other.to_owned(), elsewhere.to_owned()),
+            super::super::PendingRoomJoinRetry {
+                last_sent: std::time::Instant::now(),
+                attempts: 1,
+            },
+        );
+        c.manager.current_room_id = room.clone();
+        c.manager.current_supernode_id = other.to_owned();
+
+        c.manager
+            .handle_inbound_from_supernode(node.clone(), join_denial(&c.node, &room, "join_failed"))
+            .await;
+        assert!(c
+            .manager
+            .chat_active_rooms
+            .contains(&format!("{other}:{room}")));
+        assert!(c
+            .manager
+            .pending_private_room_subscribes
+            .contains(&format!("{other}:{room}")));
+        assert_eq!(c.manager.current_room_id, room);
+        assert_eq!(c.manager.current_supernode_id, other);
+        assert!(events(&mut c).iter().any(|e| matches!(
+            e,
+            ConnectionEvent::RoomJoinRejected { reason, .. } if reason == "join_failed"
+        )));
+
+        c.manager
+            .handle_inbound_from_supernode(node, join_denial(&c.node, &room, "room_secret_rotated"))
+            .await;
+        assert!(!c
+            .manager
+            .chat_active_rooms
+            .iter()
+            .any(|k| k.ends_with(&format!(":{room}"))));
+        assert!(!c
+            .manager
+            .pending_private_room_subscribes
+            .iter()
+            .any(|k| k.ends_with(&format!(":{room}"))));
+        assert!(c
+            .manager
+            .chat_active_rooms
+            .contains(&format!("{other}:{elsewhere}")));
+        assert!(c.manager.chat_active_rooms.contains("nocolon"));
+        assert!(!c
+            .manager
+            .pending_room_join_retries
+            .keys()
+            .any(|(_, id)| id == &room));
+        assert!(c
+            .manager
+            .pending_room_join_retries
+            .contains_key(&(other.to_owned(), elsewhere.to_owned())));
+        assert!(c.manager.current_room_id.is_empty());
+        assert!(c.manager.current_supernode_id.is_empty());
+        assert!(events(&mut c).iter().any(|e| matches!(
+            e,
+            ConnectionEvent::RoomJoinRejected { reason, room_id, .. }
+                if reason == "room_secret_rotated" && room_id == &room
+        )));
     }
 }

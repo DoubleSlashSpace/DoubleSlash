@@ -53,6 +53,7 @@ Resolved from `DOUBLESLASH_HOME` (manager sets this per instance). Default layou
 | `reusable_invite.json` | Invite payload | Read by `invite` command. Removed only when a nameless address change would leave it pointing at the old socket |
 | `web/`, `games/<slug>/` | In-app portal assets | The binary seeds a missing built-in file and refreshes one only while it still matches the copy recorded in `.portal-seed.json`. Operator edits and any other file stay across restart and redeploy. Not synced by the manager |
 | `trusted_module_keys.txt` | Plugin signer keys | Not pushed by manager yet |
+| `revoked_peers.txt` | Operator revocation list, one public id per line. The node re-reads it every five seconds | Edited only by `revoke` / `unrevoke`, on every member of a selected instance's cluster. Persistent. Never edit `peers.json` instead: the running node owns it |
 
 There is deliberately no `sfu_rooms.json`: room definitions are encrypted, client-owned state, while supernodes host SFU rooms in memory and idle-GC them. The manager must never add room persistence to a supernode deployment.
 
@@ -237,6 +238,7 @@ Global:
   status  [--host …] [--instance …] [--all]
   logs    [--host …] [--instance …] [--all] [-f] [-n lines]
   invite  [--host …] [--instance …] [--all]
+  revoke | unrevoke [--host …] [--instance …] [--all] <peer-id>…
   exec    [--host …] [--instance …] <remote shell command>
   remove  [--host …] [--instance …] [--yes]   # local inventory only
   uninstall [--host …] [--instance …] [--purge] [--yes]

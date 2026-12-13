@@ -441,6 +441,18 @@ pub mod ffi {
             room_name: QString,
         );
 
+        #[qinvokable]
+        #[rust_name = "can_reset_room_invites"]
+        fn canResetRoomInvites(self: Pin<&mut AppBridge>, room_id: &QString) -> bool;
+
+        #[qinvokable]
+        #[rust_name = "reset_room_invites"]
+        fn resetRoomInvites(self: Pin<&mut AppBridge>, supernode_id: &QString, room_id: &QString);
+
+        #[qsignal]
+        #[rust_name = "room_invites_reset"]
+        fn roomInvitesReset(self: Pin<&mut AppBridge>, error: QString);
+
         /// Hide an SFU room from the local Rooms sidebar (not deleted on the supernode).
         #[qinvokable]
         #[rust_name = "remove_room"]
@@ -3231,6 +3243,44 @@ impl ffi::AppBridge {
             }
             None => QString::default(),
         }
+    }
+
+    fn can_reset_room_invites(self: Pin<&mut Self>, room_id: &QString) -> bool {
+        let state = self.rust();
+        state.room_store.as_ref().is_some_and(|rooms| {
+            rooms
+                .read()
+                .can_rotate_room_secret(&room_id.to_string(), &state.my_public_id)
+        })
+    }
+
+    fn reset_room_invites(mut self: Pin<&mut Self>, supernode_id: &QString, room_id: &QString) {
+        let state = self.rust();
+        let (Some(runtime), Some(rooms), Some(identity), Some(tx), Some(node)) = (
+            state.rt_handle.clone(),
+            state.room_store.clone(),
+            state.identity.clone(),
+            state.conn_cmd_tx.clone(),
+            state.resolve_supernode_node_id_str(&supernode_id.to_string()),
+        ) else {
+            self.as_mut()
+                .room_invites_reset(QString::from("Connect to the room’s supernode first."));
+            return;
+        };
+        let room_id = room_id.to_string();
+        let thread = self.qt_thread();
+        runtime.spawn(async move {
+            let error =
+                crate::connection_manager::reset_room_invites(rooms, identity, tx, node, room_id)
+                    .await
+                    .err()
+                    .unwrap_or_default();
+            let _ = thread.queue(move |mut bridge: Pin<&mut ffi::AppBridge>| {
+                bridge
+                    .as_mut()
+                    .room_invites_reset(QString::from(error.as_str()));
+            });
+        });
     }
 
     fn generate_room_invite_for_peer(
@@ -9252,6 +9302,24 @@ fn merge_own_rooms(
         forget_removed_room(bridge.as_mut(), &sid, room_id);
     }
     if merged.changed {
+        // The store now holds the secret a sibling rotated. The live manager
+        // still has the certificate that secret replaced until it learns this
+        // pair, and the next room message would present the two mixed.
+        let learned = {
+            let r = bridge.rust();
+            match (r.conn_cmd_tx.clone(), r.room_store.clone()) {
+                (Some(tx), Some(rs)) => Some((tx, rs.read().held_secret_rotations())),
+                _ => None,
+            }
+        };
+        if let Some((tx, rotations)) = learned {
+            for (room_cert, invite_token) in rotations {
+                let _ = tx.try_send(ConnectionCommand::LearnRoomCredential {
+                    room_cert,
+                    invite_token,
+                });
+            }
+        }
         emit_local_rooms_for_all_supernodes(bridge.as_mut());
     }
     if reply_wanted || merged.sibling_behind {
@@ -10309,15 +10377,22 @@ fn dispatch_event(
                     .pending_room_rosters
                     .remove(&room_roster_key(canon.as_str(), room_id.as_str()));
 
+                // A private room id names one room on every host. The kick can
+                // arrive from a cluster sibling of the node the microphone is
+                // aimed at, so that reason matches the room id alone.
+                let rotated = reason == "room_secret_rotated";
                 let voice_match = {
                     let r = bridge.rust();
                     r.voice_room_id == room_id
-                        && (r.voice_supernode_id == canon || r.voice_supernode_id == supernode_id)
+                        && (rotated
+                            || r.voice_supernode_id == canon
+                            || r.voice_supernode_id == supernode_id)
                 };
                 let current_match = {
                     let r = bridge.rust();
                     r.current_room_id == room_id
-                        && (r.current_supernode_id == canon
+                        && (rotated
+                            || r.current_supernode_id == canon
                             || r.current_supernode_id == supernode_id
                             || r.current_supernode_id.is_empty())
                 };
@@ -10358,6 +10433,11 @@ fn dispatch_event(
                     let mut r = bridge.as_mut().rust_mut();
                     r.current_room_id.clear();
                     r.current_supernode_id.clear();
+                }
+                if reason == "room_secret_rotated" && (voice_match || current_match) {
+                    bridge.as_mut().room_invites_reset(QString::from(
+                        "The owner reset room invites. Ask for a new invite.",
+                    ));
                 }
                 emit_peers_updated(bridge.as_mut());
             });

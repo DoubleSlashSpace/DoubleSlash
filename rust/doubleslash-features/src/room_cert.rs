@@ -96,6 +96,46 @@ pub struct RoomCertificate {
     /// base64url Ed25519 signature over [`RoomCertificate::signing_bytes`].
     #[serde(default)]
     pub signature: String,
+    /// Owner-signed revocation metadata, present on certificates that rotate
+    /// a private room's shared secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rotation_signature: String,
+}
+
+/// A private-room revocation watermark. Nodes can keep and relay this after
+/// forgetting the room, without keeping a room definition or a join secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomSecretRotation {
+    pub room_id: String,
+    pub owner_pub: String,
+    pub issued_at: u64,
+    pub secret_hash: String,
+    pub signature: String,
+}
+
+impl RoomSecretRotation {
+    fn signing_bytes(&self) -> Vec<u8> {
+        format!(
+            "doubleslash-room-secret-rotation-v1|{}|{}|{}|{}",
+            self.room_id, self.owner_pub, self.issued_at, self.secret_hash,
+        )
+        .into_bytes()
+    }
+
+    pub fn verify(&self) -> bool {
+        self.room_id.len() == 16
+            && self.room_id.bytes().all(|b| b.is_ascii_hexdigit())
+            && is_sha256_hex(&self.secret_hash)
+            && verify_signature(&self.owner_pub, &self.signature, &self.signing_bytes()).is_ok()
+    }
+
+    pub fn matches(&self, cert: &RoomCertificate) -> bool {
+        self == &cert.rotation()
+    }
+
+    pub fn supersedes(&self, held: &Self) -> bool {
+        (self.issued_at, &self.secret_hash) > (held.issued_at, &held.secret_hash)
+    }
 }
 
 impl RoomCertificate {
@@ -134,6 +174,7 @@ impl RoomCertificate {
             secret_hash,
             issued_at,
             signature: String::new(),
+            rotation_signature: String::new(),
         }
     }
 
@@ -148,6 +189,9 @@ impl RoomCertificate {
         m.insert("owner_pub", json!(self.owner_pub));
         m.insert("secret_hash", json!(self.secret_hash));
         m.insert("issued_at", json!(self.issued_at));
+        if !self.rotation_signature.is_empty() {
+            m.insert("rotation_signature", json!(self.rotation_signature));
+        }
         let body = serde_json::to_vec(&m).unwrap_or_default();
         let mut out = Vec::with_capacity(ROOM_CERT_LABEL.len() + 1 + body.len());
         out.extend_from_slice(ROOM_CERT_LABEL.as_bytes());
@@ -160,6 +204,31 @@ impl RoomCertificate {
     pub fn signed(mut self, sign: impl FnOnce(&[u8]) -> Vec<u8>) -> Self {
         self.signature = URL_SAFE_NO_PAD.encode(sign(&self.signing_bytes()));
         self
+    }
+
+    pub fn rotated(&self, secret: &str, now: u64, sign: impl Fn(&[u8]) -> Vec<u8>) -> Option<Self> {
+        if !self.is_private() || secret.is_empty() || self.admits_secret(secret) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.issued_at = now.max(self.issued_at.checked_add(1)?);
+        next.secret_hash = room_secret_hash(&next.room_id, secret);
+        next.rotation_signature = URL_SAFE_NO_PAD.encode(sign(&next.rotation().signing_bytes()));
+        Some(next.signed(sign))
+    }
+
+    pub fn secret_rotation(&self) -> Option<RoomSecretRotation> {
+        (!self.rotation_signature.is_empty()).then(|| self.rotation())
+    }
+
+    fn rotation(&self) -> RoomSecretRotation {
+        RoomSecretRotation {
+            room_id: self.room_id.clone(),
+            owner_pub: self.owner_pub.clone(),
+            issued_at: self.issued_at,
+            secret_hash: self.secret_hash.clone(),
+            signature: self.rotation_signature.clone(),
+        }
     }
 
     /// Check the schema, the field vocabulary, the room id's binding to the
@@ -183,16 +252,14 @@ impl RoomCertificate {
         {
             return Err(RoomCertError::SecretHash);
         }
-        let key = decode_b64url(&self.owner_pub)
-            .and_then(|b| <[u8; 32]>::try_from(b).ok())
-            .and_then(|b| VerifyingKey::from_bytes(&b).ok())
-            .ok_or(RoomCertError::Signature)?;
-        let sig = decode_b64url(&self.signature)
-            .and_then(|b| <[u8; 64]>::try_from(b).ok())
-            .map(|b| Signature::from_bytes(&b))
-            .ok_or(RoomCertError::Signature)?;
-        key.verify(&self.signing_bytes(), &sig)
-            .map_err(|_| RoomCertError::Signature)
+        verify_signature(&self.owner_pub, &self.signature, &self.signing_bytes())?;
+        if self
+            .secret_rotation()
+            .is_some_and(|rotation| !rotation.verify())
+        {
+            return Err(RoomCertError::Signature);
+        }
+        Ok(())
     }
 
     pub fn is_private(&self) -> bool {
@@ -219,12 +286,22 @@ impl RoomCertificate {
                 == 0
     }
 
-    /// Whether `self` should replace `held` for the same room: the same owner,
-    /// issued later.
+    /// Whether `self` should replace `held` for the same room. Once the owner
+    /// rotates the secret, a pre-rotation certificate cannot replace it.
     pub fn supersedes(&self, held: &RoomCertificate) -> bool {
         self.room_id == held.room_id
             && held.is_owner(&self.owner_pub)
-            && self.issued_at > held.issued_at
+            && match (
+                self.rotation_signature.is_empty(),
+                held.rotation_signature.is_empty(),
+            ) {
+                (false, true) => true,
+                (true, false) => false,
+                (true, true) => self.issued_at > held.issued_at,
+                (false, false) => {
+                    (self.issued_at, &self.secret_hash) > (held.issued_at, &held.secret_hash)
+                }
+            }
     }
 
     /// Parse a certificate from a JSON value and verify it.
@@ -288,6 +365,19 @@ fn decode_b64url(s: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).ok()
 }
 
+fn verify_signature(owner: &str, signature: &str, bytes: &[u8]) -> Result<(), RoomCertError> {
+    let key = decode_b64url(owner)
+        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+        .and_then(|b| VerifyingKey::from_bytes(&b).ok())
+        .ok_or(RoomCertError::Signature)?;
+    let sig = decode_b64url(signature)
+        .and_then(|b| <[u8; 64]>::try_from(b).ok())
+        .map(|b| Signature::from_bytes(&b))
+        .ok_or(RoomCertError::Signature)?;
+    key.verify(bytes, &sig)
+        .map_err(|_| RoomCertError::Signature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +394,28 @@ mod tests {
     fn cert(key: &SigningKey, id: &str, room_type: &str, secret: &str) -> RoomCertificate {
         RoomCertificate::new(id, "General", room_type, "owner", secret, 1_000)
             .signed(|b| key.sign(b).to_bytes().to_vec())
+    }
+
+    #[test]
+    fn rotation_signature_is_bound_to_the_certificate_and_the_new_secret() {
+        let (key, id) = owner();
+        let original = cert(&key, &id, "private", "first");
+        let rotated = original
+            .rotated("second", original.issued_at, |bytes| {
+                key.sign(bytes).to_bytes().to_vec()
+            })
+            .unwrap();
+        assert!(rotated.supersedes(&original));
+        assert!(rotated.admits_secret("second"));
+        assert!(!rotated.admits_secret("first"));
+        assert!(rotated.verify().is_ok());
+        let mut watermark = rotated.secret_rotation().unwrap();
+        assert!(watermark.verify());
+        watermark.issued_at += 1;
+        assert!(!watermark.verify());
+        let mut stripped = rotated;
+        stripped.rotation_signature.clear();
+        assert!(stripped.verify().is_err());
     }
 
     #[test]

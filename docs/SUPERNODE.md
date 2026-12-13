@@ -131,6 +131,7 @@ See `rust/doubleslash-supernode/src/manifest.rs` for the full schema. The exampl
 - Up to 32 participants per room.
 - Native desktop and Android clients (in-app portal games do not carry room voice/chat).
 - Room definitions and participant payloads are not persisted by the node. Clients save encrypted definitions and rematerialize them on reconnect. User-created rooms expire after 900 seconds with no voice participants or text subscribers; `default` is retained.
+- Keep `room_secret_rotations.json` with the node's data across restarts and updates. It holds owner-signed revocation metadata so old invite links stay invalid after a room expires or a node restarts. Upgrade all members of a cluster to support invite resets.
 - Any member can bring a forgotten room back: clients carry the owner-signed room certificate on every create, join, subscribe and invite, and the node recreates the room from it with the owner's type and policy. A private room admits whoever presents the join secret the certificate commits to. Without a certificate a client can create only its own room.
 - Room file transfers use signed `SfuFile*` frames and are verified by recipients before saving. They are **advertised, then pulled**: `sfu_file_offer` carries metadata only, and chunks are sent only to members who answer with `sfu_file_request`. The supernode routes those chunks to the single peer named in the frame's `to` field and, as always, stores nothing — a member who accepts late is served by the original sender re-reading the file, not from any relay cache.
 - Updated clients accept files up to 4 GiB (4,294,967,296 bytes); older clients still enforce their own smaller limit. Anything over 8 MiB is streamed from and to disk, so neither client holds the file in memory. This is a client limit; supernode quotas and queues do not increase.
@@ -179,6 +180,12 @@ In `code`, `tos`, and `ad` modes, room chat and voice require a portal grant on 
 Listener addresses in `listen_addr` and `ws_listen_addr` preserve both the IP and port, including loopback restrictions. Use numeric IP addresses and bracket IPv6, for example `[::1]:3478`. Invalid addresses stop startup. Without these fields, listeners use `0.0.0.0` and their environment-configured ports.
 
 See `src/access.rs` for the trait and examples.
+
+### Revoking a peer
+
+To cut off a peer the node already trusts, list its public id in `revoked_peers.txt` in the data directory: one id per line, padded or unpadded, with `#` starting a comment. The node reads the file at startup and again every five seconds, so no restart is needed. A newly listed peer loses its relay connection and ticket, leaves every SFU room (the remaining members see it go and the room key rotates past it), and receives `RelayRevoke`. It is then refused if it comes back through the node's invite, a room invite, or a cluster sibling's `PeerAuth`. An id listed before the peer ever connected is refused on arrival.
+
+Removing the line lifts the revocation: a peer that was trusted before is trusted again, and one that is still connected gets its tickets back. A line that is not a public id is logged and ignored. If the file cannot be read, the node keeps the revocations it already has. With the manager, `supernode-manager revoke <id>…` and `unrevoke <id>…` edit this file on every server of the selected instance's cluster; a cluster member revoked alone would still be reachable through its siblings.
 
 ## Tickets & Endpoint Mailbox
 

@@ -86,6 +86,7 @@ install [--allow-decluster]
 config-push [--no-restart] [--allow-decluster]
 logs [-f] [-n <lines>]
 invite
+revoke <peer-id>... | unrevoke <peer-id>...
 exec <remote-shell-command>
 remove [--yes]
 uninstall [--purge] [--yes]
@@ -97,7 +98,10 @@ tui
 ```
 
 Host-scoped commands accept `--host`, `--instance` and `--all`.
-`exec` uses the first match. `remove` edits local inventory only;
+`exec` uses the first match. `revoke` and `unrevoke` edit the node's
+`revoked_peers.txt` on the selected instances and on every other server of
+their clusters; the running node applies the change within seconds (see
+[Revoking a peer](SUPERNODE.md#revoking-a-peer)). `remove` edits local inventory only;
 `uninstall` stops/disables the remote service, and `--purge` also deletes
 its data. The TUI offers fleet editing, room/feature configuration, lifecycle,
 build/deploy, cluster sync, logs and invite views. CLI `build-deploy` requires
@@ -123,6 +127,7 @@ endpoint mailbox, access grants, and operator portal assets. Reinstall is not a 
 | `identity.json`, `peers.json`, `supernode_endpoints.json` | Node persistent state; preserve across redeploy |
 | `access_grants_open.json`, `access_grants_tos.json`, `access_grants_ad.json`, `access_grants_code.json` | Peers who passed that gate; preserve across redeploy. A new access code leaves `access_grants_code.json` grants from the previous code unloaded |
 | `reusable_invite.json` | Node invite, read through the manager |
+| `revoked_peers.txt` | Operator revocation list, edited by `revoke` / `unrevoke`; preserve across redeploy |
 | `supernode.toml` | Rendered configuration; runtime applies bind/access/feature/cluster settings |
 | `identity_file` inventory/manifest field | Descriptive only; runtime still loads `identity.json` |
 | `web/`, `games/` | Operator assets. Built-in pages are seeded when missing and replaced only while they still match the last copy this node wrote |
