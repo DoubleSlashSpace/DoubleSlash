@@ -2,6 +2,8 @@ name: Android
 
 # Builds the APK and attaches it to a rolling `android-nightly` prerelease, so
 # a test device can be updated from its own browser with no USB and no LAN.
+# The same job runs the Gradle unit tests, cargo-ndk clippy, and a minified
+# release APK. The nightly file stays the debug APK.
 #
 # Deliberately a separate workflow rather than a job in release.yml: the Android
 # toolchain is the fussiest in the repo (a pinned NDK, a pinned CMake, an NDK
@@ -115,12 +117,44 @@ jobs:
           # version than the one this build is known to work with.
           echo "$ANDROID_SDK_ROOT/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
 
+      - name: Run Gradle unit tests
+        # Same task as scripts/ci_local.ps1 when an SDK is present. These are
+        # JVM tests and do not build the native core. They follow the license
+        # accept above: compileSdk 36 may have to be downloaded, and an
+        # unaccepted license fails that download.
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --console=plain --no-daemon
+
       - name: Install cargo-ndk
         run: |
           set -euo pipefail
           if ! command -v cargo-ndk > /dev/null; then
             cargo install cargo-ndk --locked
           fi
+
+      - name: Clippy the Android JNI library
+        # Same invocation as scripts/ci_local.ps1: the cdylib, arm64-v8a, the
+        # API in android/gradle.properties, warnings denied. CARGO_TARGET_DIR
+        # matches the cache above so this does not share the host target dir.
+        # ANDROID_SDK_ROOT comes from the runner image, so read it in the shell.
+        # ${{ env.ANDROID_SDK_ROOT }} is empty: the workflow never sets it.
+        working-directory: rust/doubleslash-android
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target-android
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "ANDROID_SDK_ROOT is not set on this runner"
+            exit 1
+          fi
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          NDK_API="$(grep -E '^doubleslash\.ndkApi=' ../../android/gradle.properties | cut -d= -f2 | tr -d '[:space:]')"
+          if [ -z "$NDK_API" ]; then
+            echo "android/gradle.properties does not set doubleslash.ndkApi"
+            exit 1
+          fi
+          cargo ndk -t arm64-v8a --platform "$NDK_API" clippy --lib -- -D warnings
 
       - name: Decode the signing keystore
         if: env.KEYSTORE_B64 != ''
@@ -146,6 +180,22 @@ jobs:
 
       - name: Install license tooling
         run: cargo install cargo-about --version 0.8.4 --locked
+
+      - name: Build the minified release APK
+        # R8 minify and resource shrinking are on for this build type. With
+        # ANDROID_KEYSTORE_B64 unset, Gradle leaves it unsigned. The nightly
+        # below stays the debug APK testers install.
+        working-directory: android
+        env:
+          DOUBLESLASH_BUILD_ID: ${{ env.BUILD_STAMP }}
+        run: ./gradlew assembleRelease --console=plain --no-daemon
+
+      - name: Upload the minified release APK
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: android-release-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
 
       - name: Build the APK
         working-directory: android

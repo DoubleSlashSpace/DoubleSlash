@@ -146,7 +146,10 @@ When an Android SDK is configured they also run `gradlew testDebugUnitTest`;
 when the pinned NDK, `cargo-ndk`, and `aarch64-linux-android` are present they
 clippy the JNI cdylib through cargo-ndk. Pass `-IncludeAndroidApk` /
 `--include-android-apk` for `assembleDebug`. Skip the NDK clippy with
-`-SkipAndroidNdk` / `--skip-android-ndk`.
+`-SkipAndroidNdk` / `--skip-android-ndk`. The Android workflow runs those
+Gradle unit tests and the cargo-ndk clippy on `develop`, and it also runs
+`assembleRelease` so the minified release build is exercised. The nightly
+prerelease stays the debug APK.
 
 ```powershell
 cd rust/doubleslash-android && cargo test        # host - no device needed
