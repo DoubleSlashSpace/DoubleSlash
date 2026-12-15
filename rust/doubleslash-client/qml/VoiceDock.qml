@@ -44,6 +44,9 @@ Rectangle {
     property string videoOverlaysJson: "[]"
     /// Why video cannot be shared, or "".
     property string videoUnavailableReason: ""
+    /// The camera was asked for and could not run. Empty when sharing, or
+    /// after the user turns it off.
+    property string videoCaptureError: ""
     /// The failure is the platform/encoder rather than the hardware.
     property bool videoEncoderMissing: false
     /// Audio mode the share menu pre-selects: "auto" | "system" | "off".
@@ -322,6 +325,15 @@ Rectangle {
             }
         }
 
+        Text {
+            visible: root.videoCaptureError !== "" && !root.videoOn
+            Layout.fillWidth: true
+            text: root.videoCaptureError
+            color: Theme.warn
+            font.pixelSize: Theme.fontSizeCaption
+            wrapMode: Text.WordWrap
+        }
+
         // Why a trust invite from the tree did not go.
         Text {
             visible: root.inviteNotice !== ""
@@ -423,11 +435,13 @@ Rectangle {
                 opacity: root.videoEncoderMissing ? 0.4 : 1.0
                 tip: root.videoEncoderMissing
                     ? root.videoUnavailableReason
-                    : (!root.videoOn
-                        ? qsTr("Share video")
-                        : (root.shareAudioOn
-                            ? qsTr("Stop sharing (video and audio)")
-                            : qsTr("Stop sharing (video only)")))
+                    : (root.videoCaptureError !== "" && !root.videoOn
+                        ? root.videoCaptureError
+                        : (!root.videoOn
+                            ? qsTr("Share video")
+                            : (root.shareAudioOn
+                                ? qsTr("Stop sharing (video and audio)")
+                                : qsTr("Stop sharing (video only)"))))
                 showTip: !sharePopup.opened
                 // Stopping needs no menu; starting asks about audio.
                 onClicked: {

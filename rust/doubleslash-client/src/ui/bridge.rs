@@ -108,6 +108,10 @@ pub mod ffi {
         /// device, and a call takes it over. The settings surface is fed by
         /// whichever is running, so it should watch both.
         #[qproperty(bool, video_preview_active)]
+        /// Set when a camera open or a running capture fails. Empty after a
+        /// successful start and after the user turns the camera off, so a
+        /// chosen stop stays "camera off" and a dead device stays unavailable.
+        #[qproperty(QString, video_capture_error)]
         #[qproperty(bool, backup_busy)]
         #[qproperty(QString, backup_result)]
         /// True while any command that changes a managed server is running.
@@ -1452,6 +1456,14 @@ pub struct AppBridgeRust {
     /// change to the set. The authoritative copy — the one compared against
     /// before anything goes on the wire — lives in the connection manager.
     video_subscribed: HashSet<String>,
+    /// A watch set the UI published before `conn_cmd_tx` existed.
+    ///
+    /// MainWindow publishes the empty set from `Component.onCompleted`, and
+    /// that runs before unlock installs the command channel. Dropping the
+    /// call leaves the manager with "the UI has never spoken", so a later
+    /// voice join announces nothing and the supernode keeps forwarding every
+    /// sender. Held here and delivered once the channel exists.
+    pending_video_subscriptions: Option<Vec<String>>,
     /// Video codecs each peer advertised in `CAPABILITY_ANNOUNCE`.
     ///
     /// Mirrored here rather than queried from the manager because the codec has
@@ -1500,6 +1512,8 @@ pub struct AppBridgeRust {
     /// call that is sending: this one encodes nothing and reaches no peer. Only
     /// one of the two is ever `Some` — the device cannot be opened twice.
     video_preview: Option<crate::video::sender::VideoSender>,
+    /// Backing field for `video_capture_error`.
+    video_capture_error: QString,
     sfu_cmd_tx: Option<mpsc::Sender<SfuCommand>>,
     updater_cmd_tx: Option<mpsc::Sender<crate::github_updater::UpdaterCommand>>,
     automatic_update_checks_enabled: bool,
@@ -1929,6 +1943,7 @@ impl Default for AppBridgeRust {
             video_active: false,
             peer_video_active: HashSet::new(),
             video_subscribed: HashSet::new(),
+            pending_video_subscriptions: None,
             peer_video_codecs: HashMap::new(),
             media_clock: None,
             content_audio_active: false,
@@ -1939,6 +1954,7 @@ impl Default for AppBridgeRust {
             video_sender: None,
             video_preview_active: false,
             video_preview: None,
+            video_capture_error: QString::default(),
             sfu_cmd_tx: None,
             updater_cmd_tx: None,
             automatic_update_checks_enabled: true,
@@ -2801,6 +2817,13 @@ impl ffi::AppBridge {
             r.ollama_cmd_tx = maybe_ollama_cmd;
             r.ollama_available = ollama_is_available;
         }
+        // QML publishes the empty watch set during component completion,
+        // which is before this channel exists. Deliver that publish now so
+        // a voice join can announce it, including when the set is empty.
+        if let Some(senders) = self.as_mut().rust_mut().pending_video_subscriptions.take() {
+            let json = serde_json::to_string(&senders).unwrap_or_else(|_| "[]".to_owned());
+            self.as_mut().set_video_subscriptions(&QString::from(json));
+        }
         // The built-in room's history from before it was keyed per node goes
         // to the node this profile joined first. Does nothing once it has run.
         if let Some(first) = peer_store.read().first_joined_supernode_id() {
@@ -3631,12 +3654,15 @@ impl ffi::AppBridge {
         self.as_mut().stop_video_preview();
 
         if !on {
+            // A chosen stop is "camera off", not a dead device.
+            self.as_mut().set_video_capture_error(QString::default());
             // Share the full cleanup with leave-room / end-call: content audio
             // cannot outlive the session clock, and a half-stop that leaves
             // capture running after the camera is off is a lifecycle leak.
             self.as_mut().stop_local_video();
             return false;
         }
+        self.as_mut().set_video_capture_error(QString::default());
 
         let Some(conn_tx) = self.rust().conn_cmd_tx.clone() else {
             warn!("[video] cannot start camera before the backend is initialised");
@@ -3736,6 +3762,10 @@ impl ffi::AppBridge {
                 }
                 Err(e) => {
                     warn!("[video] no usable {} encoder: {e}", codec.as_str());
+                    self.as_mut().set_video_capture_error(QString::from(
+                        format!("Video unavailable — no usable {} encoder.", codec.as_str())
+                            .as_str(),
+                    ));
                     return false;
                 }
             };
@@ -3840,6 +3870,7 @@ impl ffi::AppBridge {
         self.as_mut().stop_video_preview();
 
         if !on {
+            self.as_mut().set_video_capture_error(QString::default());
             return false;
         }
 
@@ -3881,8 +3912,21 @@ impl ffi::AppBridge {
                 &device_id.to_string(),
                 &overlays_json.to_string(),
             );
-            let preview =
-                crate::video::sender::VideoSender::start_preview(layout, quality, preview_id);
+            self.as_mut().set_video_capture_error(QString::default());
+            let qt = self.as_mut().qt_thread();
+            let preview = crate::video::sender::VideoSender::start_preview(
+                layout,
+                quality,
+                preview_id,
+                move |end| {
+                    let Some(reason) = end.failure().map(str::to_owned) else {
+                        return;
+                    };
+                    let _ = qt.queue(move |bridge: Pin<&mut ffi::AppBridge>| {
+                        preview_died(bridge, &reason);
+                    });
+                },
+            );
             self.as_mut().rust_mut().video_preview = Some(preview);
             self.as_mut().set_video_preview_active(true);
             true
@@ -4026,9 +4070,6 @@ impl ffi::AppBridge {
     /// the sender's own keyframe interval comes round — seconds of nothing at
     /// exactly the moment the user asked to see someone.
     fn set_video_subscriptions(mut self: Pin<&mut Self>, peer_ids_json: &QString) {
-        let Some(tx) = self.rust().conn_cmd_tx.clone() else {
-            return;
-        };
         let senders: Vec<String> = serde_json::from_str::<Vec<String>>(&peer_ids_json.to_string())
             .unwrap_or_default()
             .into_iter()
@@ -4041,6 +4082,13 @@ impl ffi::AppBridge {
                         .is_some_and(|ps| ps.read().is_blocked(s))
             })
             .collect();
+        let tx = self.rust().conn_cmd_tx.clone();
+        let Some(tx) = tx else {
+            // The UI has spoken. Remember it until unlock installs the channel.
+            self.as_mut().rust_mut().pending_video_subscriptions = Some(senders);
+            return;
+        };
+        self.as_mut().rust_mut().pending_video_subscriptions = None;
 
         let added: Vec<String> = {
             let known = &self.rust().video_subscribed;
@@ -6200,12 +6248,33 @@ fn capture_died(mut bridge: Pin<&mut ffi::AppBridge>, reason: &str) {
     }
     warn!("[video] capture ended on its own: {reason}");
     // Stops the (already dead) sender, drops the media clock, and announces
-    // camera-off to the room or the direct peer.
+    // camera-off to the room or the direct peer. The peers see camera-off.
+    // This device shows unavailable, because the user did not turn it off.
     bridge.as_mut().stop_local_video();
+    bridge
+        .as_mut()
+        .set_video_capture_error(QString::from(camera_unavailable(reason).as_str()));
     bridge
         .as_mut()
         .set_session_banner(QString::from(format!("Camera stopped — {reason}").as_str()));
     bridge.camera_capture_failed(QString::from(reason));
+}
+
+/// The settings preview died. Same on-screen unavailable state as a call
+/// capture, without announcing camera-off to anyone: a preview was never sent.
+fn preview_died(mut bridge: Pin<&mut ffi::AppBridge>, reason: &str) {
+    if bridge.rust().video_preview.is_none() {
+        return;
+    }
+    warn!("[video] capture ended on its own: {reason}");
+    bridge.as_mut().stop_video_preview();
+    bridge
+        .as_mut()
+        .set_video_capture_error(QString::from(camera_unavailable(reason).as_str()));
+}
+
+fn camera_unavailable(reason: &str) -> String {
+    format!("Camera unavailable. {reason}")
 }
 
 /// Where an auto-reply should be sent once the Ollama stream finishes.

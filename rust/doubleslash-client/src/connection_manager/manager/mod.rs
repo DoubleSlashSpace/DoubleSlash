@@ -386,17 +386,19 @@ pub struct ConnectionManager {
     /// Last keyframe request sent per peer, for the rate limit in
     /// [`Self::send_video_keyframe_request`].
     video_keyframe_last: HashMap<String, std::time::Instant>,
-    /// Senders whose room video we last asked the supernode to forward, sorted.
+    /// Senders whose room video the UI last asked the supernode to forward,
+    /// sorted, with the room that announcement was for.
     ///
-    /// `None` means we have never announced a set, which is materially
-    /// different from `Some(vec![])`: the supernode forwards everything until
-    /// told otherwise, so "nothing announced yet" must not be replayed as
-    /// "subscribe to nobody" on reconnect. See
+    /// `None` means the UI has never published a set. That is different from
+    /// `Some((room, vec![]))`: the supernode forwards everything until told
+    /// otherwise, so a join before the UI has spoken must not be replayed as
+    /// "subscribe to nobody". An empty room id means the UI has spoken and we
+    /// were not in a voice room yet; the next join announces that set. See
     /// [`Self::resend_video_subscriptions`].
     ///
-    /// Held with the room it was sent for. Suppression compares both: the same
-    /// set announced in a *different* room is news to that room's supernode,
-    /// which starts out forwarding everything.
+    /// Suppression compares both the room and the set: the same set announced
+    /// in a *different* room is news to that room's supernode, which starts
+    /// out forwarding everything.
     video_subscriptions: Option<(String, Vec<String>)>,
     /// Whether our camera is on, as last announced by
     /// [`Self::send_video_state`].

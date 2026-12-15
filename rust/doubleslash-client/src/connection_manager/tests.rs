@@ -3386,6 +3386,57 @@ async fn the_same_set_is_announced_again_in_a_new_room() {
     );
 }
 
+/// The desktop publishes an empty watch set as soon as the window exists,
+/// which is before any voice room. That set has to be remembered and sent
+/// once a room exists: until the supernode hears it, it forwards every sender.
+#[tokio::test]
+async fn a_watch_set_published_before_the_room_is_announced_on_join() {
+    use crate::protocol::MessageType;
+
+    fn announced(sent: &[crate::protocol::SignalingMessage]) -> Vec<Vec<String>> {
+        sent.iter()
+            .filter(|m| m.msg_type == MessageType::SfuVideoSubscribe)
+            .map(|m| {
+                m.payload
+                    .get("senders")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|s| s.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-AAAA");
+
+    t.cm.test_set_video_subscriptions(vec![]).await;
+    assert!(
+        announced(&harness::drain_ws(&mut sn)).is_empty(),
+        "there is no room yet, so the empty set stays local"
+    );
+
+    t.cm.test_set_room("SN-AAAA", "room-1");
+    t.cm.test_resend_video_subscriptions().await;
+    assert_eq!(
+        announced(&harness::drain_ws(&mut sn)),
+        vec![Vec::<String>::new()],
+        "joining voice must announce the empty set the UI already published"
+    );
+
+    // A later join of another room hears it too. The first room's supernode
+    // already has the set; this one does not.
+    t.cm.test_set_room("SN-AAAA", "room-2");
+    t.cm.test_resend_video_subscriptions().await;
+    assert_eq!(
+        announced(&harness::drain_ws(&mut sn)),
+        vec![Vec::<String>::new()]
+    );
+}
+
 /// Before the UI has said anything there is no set to replay, and announcing an
 /// empty one would be wrong: the supernode's default is "forward everything",
 /// which is exactly right until the first tile decision is made.

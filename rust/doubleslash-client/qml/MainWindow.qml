@@ -4221,6 +4221,7 @@ ApplicationWindow {
                 contentAudioMode: settingsModel.content_audio_mode
 
                 videoUnavailableReason: root.videoUnavailableReason
+                videoCaptureError: backend.video_capture_error
                 videoEncoderMissing: !root.videoEncoderAvailable
 
                 onShareOptionsOpened: root.refreshShareCaptureSources()

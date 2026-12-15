@@ -5,7 +5,7 @@ import DoubleSlash.Client 1.0
 // The voice dock: where the call is, who in it is sharing video unwatched,
 // and the controls — and the Peers | Rooms toggle that sits by the logo.
 Item {
-    width: 300
+    width: 500
     height: 300
 
     VoiceDock {
@@ -24,6 +24,7 @@ Item {
     SignalSpy { id: muteSpy; target: dock; signalName: "muteToggled" }
     SignalSpy { id: openSpy; target: dock; signalName: "openSessionRequested" }
     SignalSpy { id: toggleSpy; target: toggle; signalName: "activated" }
+    SignalSpy { id: saveSpy; target: toggle; signalName: "saveRequested" }
 
     TestCase {
         name: "VoiceDock"
@@ -36,6 +37,9 @@ Item {
             muteSpy.clear()
             openSpy.clear()
             toggleSpy.clear()
+            toggle.currentIndex = 1
+            toggle.saveMode = false
+            saveSpy.clear()
         }
 
         function textShown(item, text) {
@@ -92,12 +96,50 @@ Item {
             tryVerify(function () { return dock.implicitHeight > Theme.barHeight + Theme.barMargin })
         }
 
-        function test_toggle_reports_the_picked_list() {
-            toggle.currentIndex = 0
-            // The second segment is the right half.
-            mouseClick(toggle, toggle.width * 0.75, toggle.height / 2)
+        function test_header_navigation_data() {
+            return [
+                { tag: "settings", index: 0 },
+                { tag: "peers", index: 1 },
+                { tag: "rooms", index: 2 }
+            ]
+        }
+
+        function test_header_navigation(data) {
+            var segment = findChild(toggle, "headerTab" + data.index)
+            verify(segment !== null)
+            mouseClick(segment, segment.width / 2, segment.height / 2)
             compare(toggleSpy.count, 1)
-            compare(toggleSpy.signalArguments[0][0], 1)
+            compare(toggleSpy.signalArguments[0][0], data.index)
+            toggle.currentIndex = data.index
+            verify(segment.selected)
+            for (var i = 0; i < 3; i++)
+                compare(findChild(toggle, "headerTab" + i).selected, i === data.index)
+        }
+
+        function test_settings_segment_is_icon_only_and_first() {
+            var settings = findChild(toggle, "headerTab0")
+            var peers = findChild(toggle, "headerTab1")
+            var rooms = findChild(toggle, "headerTab2")
+            verify(settings.x < peers.x && peers.x < rooms.x)
+            verify(!textShown(settings, "Settings"))
+            verify(textShown(peers, "Peers"))
+            verify(textShown(rooms, "Rooms"))
+        }
+
+        function test_gear_saves_while_settings_are_unsaved() {
+            toggle.currentIndex = 0
+            toggle.saveMode = true
+            var gear = findChild(toggle, "headerTab0")
+            compare(gear.label, "Save settings")
+            mouseClick(gear, gear.width / 2, gear.height / 2)
+            compare(saveSpy.count, 1)
+            compare(toggleSpy.count, 0)
+
+            toggle.saveMode = false
+            compare(gear.label, "Settings")
+            mouseClick(gear, gear.width / 2, gear.height / 2)
+            compare(saveSpy.count, 1)
+            compare(toggleSpy.count, 1)
         }
     }
 }

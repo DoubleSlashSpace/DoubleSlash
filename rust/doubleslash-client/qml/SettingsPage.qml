@@ -938,13 +938,16 @@ Item {
                         Label {
                             text: !cameraCard.encoderAvailable
                                 ? "Video unavailable on this platform — no encoder."
-                                : (cameraCombo.count <= 1
-                                    ? "No capture sources detected."
-                                    : (backend && backend.video_active
-                                        ? "Sharing is on."
-                                        : (backend && backend.video_preview_active
-                                            ? "Previewing — nobody else can see this."
-                                            : "Sharing is off.")))
+                                : (backend && backend.video_capture_error !== ""
+                                    && !(backend.video_active || backend.video_preview_active)
+                                    ? backend.video_capture_error
+                                    : (cameraCombo.count <= 1
+                                        ? "No capture sources detected."
+                                        : (backend && backend.video_active
+                                            ? "Sharing is on."
+                                            : (backend && backend.video_preview_active
+                                                ? "Previewing — nobody else can see this."
+                                                : "Sharing is off."))))
                             color: cameraCard.previewBlockedReason !== "" ? Theme.warn : Theme.muted
                             font.pixelSize: Theme.fontSizeCaption
                         }

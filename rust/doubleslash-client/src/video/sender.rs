@@ -988,7 +988,12 @@ impl VideoSender {
     /// emits while spinning up, pacing to the preset, and releasing the device
     /// on stop — are exactly the parts a second copy would get wrong. Getting
     /// the last one wrong leaves the hardware capture light on.
-    pub fn start_preview(layout: CaptureLayout, quality: Quality, preview_peer_id: String) -> Self {
+    pub fn start_preview(
+        layout: CaptureLayout,
+        quality: Quality,
+        preview_peer_id: String,
+        on_ended: impl Fn(CaptureEnd) + Send + 'static,
+    ) -> Self {
         Self::start(
             layout,
             quality,
@@ -998,10 +1003,7 @@ impl VideoSender {
             // The settings preview reaches no peer, so it is not part of a
             // synchronised session and needs no clock.
             None,
-            // Nor is anyone told when it ends: a preview that dies leaves the
-            // settings page showing a still, which is exactly what "this source
-            // is not working" should look like there.
-            |_| {},
+            on_ended,
         )
     }
 

@@ -595,8 +595,14 @@ impl ConnectionManager {
         self.disarm_failover_cluster(peer_id, &room_id);
         self.current_supernode_id = peer_id.to_owned();
         self.current_room_id = room_id.clone();
-        self.send_room_join(peer_id, &room_id).await;
+        if !self.send_room_join(peer_id, &room_id).await {
+            return;
+        }
         self.ensure_room_relay(peer_id).await;
+        // This resume disarms the failover confirm, so the roster that comes
+        // back will not replay the watch set. Say it here, while the join is
+        // already on the wire.
+        self.resend_video_subscriptions().await;
         self.emit_event(ConnectionEvent::RoomFailedOver {
             supernode_id: peer_id.to_owned(),
             room_id,
@@ -1138,7 +1144,12 @@ impl ConnectionManager {
                 room_id,
                 &supernode_id[..8.min(supernode_id.len())]
             );
-            self.send_room_join(&supernode_id, &room_id).await;
+            if !self.send_room_join(&supernode_id, &room_id).await {
+                continue;
+            }
+            // A retry that finally lands has to carry the watch set too. The
+            // copies sent with the denied joins were dropped with them.
+            self.resend_video_subscriptions().await;
         }
     }
 
@@ -1927,16 +1938,20 @@ impl ConnectionManager {
     /// one starts out knowing nothing. That is why `force` exists rather than
     /// the caller clearing the cache.
     pub(super) async fn send_video_subscriptions(&mut self, senders: Vec<String>, force: bool) {
-        let senders: Vec<_> = senders
+        let mut senders: Vec<_> = senders
             .into_iter()
             .filter(|id| !self.peer_store.read().is_blocked(id))
             .collect();
-        if self.current_room_id.is_empty() || self.current_supernode_id.is_empty() {
-            return; // Direct sessions have no relay fan-out to steer.
-        }
-        let mut senders = senders;
         senders.sort();
         senders.dedup();
+        if self.current_room_id.is_empty() || self.current_supernode_id.is_empty() {
+            // The UI has spoken, including when the set is empty. There is no
+            // room to name yet, so remember it and let the voice join announce
+            // it. Dropping it here is what left the supernode forwarding every
+            // sender until the user opened a tile.
+            self.video_subscriptions = Some((String::new(), senders));
+            return;
+        }
         let room_id = self.current_room_id.clone();
         let unchanged = self
             .video_subscriptions
@@ -1969,13 +1984,13 @@ impl ConnectionManager {
         self.dispatch_outbound(msg).await;
     }
 
-    /// Re-announce the current subscription set to a supernode that has not
+    /// Re-announce the set the UI last asked for to a supernode that has not
     /// seen it — after a join, a reconnect, or a failover onto another node.
     ///
-    /// A no-op before the UI has said anything: with no set to announce, the
-    /// supernode's default of "forward everything" is the correct behaviour,
-    /// and announcing an empty set here would black out video that is about to
-    /// be asked for.
+    /// A no-op when the UI has never published. An empty set is a real
+    /// decision, not that absence: the supernode forwards every sender until
+    /// it hears an explicit list, so a voice join must say so even when no
+    /// tile is open.
     pub(super) async fn resend_video_subscriptions(&mut self) {
         if let Some((_, current)) = self.video_subscriptions.clone() {
             self.send_video_subscriptions(current, true).await;
