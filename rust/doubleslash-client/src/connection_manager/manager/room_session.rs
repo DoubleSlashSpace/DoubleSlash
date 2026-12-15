@@ -464,9 +464,20 @@ impl ConnectionManager {
                 live.len()
             );
             for sibling_id in &live {
-                self.failover_confirm_from.insert(sibling_id.clone());
-                self.send_room_join(sibling_id, room_id).await;
-                self.ensure_room_relay(sibling_id).await;
+                if self.queue_room_join(sibling_id, room_id).await {
+                    self.failover_confirm_from.insert(sibling_id.clone());
+                    self.ensure_room_relay(sibling_id).await;
+                }
+            }
+            if self.failover_confirm_from.is_empty() {
+                if cold.is_empty() {
+                    self.failover_pending_room = None;
+                    self.failover_in_progress.remove(lost_supernode);
+                    self.local_join_failed(first, room_id);
+                    return;
+                }
+                self.current_supernode_id.clear();
+                self.failover_pending_room = None;
             }
         }
 
@@ -480,7 +491,7 @@ impl ConnectionManager {
         // before roster gossip refills it) hijack a working failover and strand
         // us on `room_absent`. A successful fan-out also disarms these on
         // confirmation, but not arming it here removes the race entirely.
-        if live.is_empty() {
+        if self.failover_confirm_from.is_empty() {
             self.pending_failover_rejoin
                 .insert(lost_supernode.to_owned(), room_id.to_owned());
             self.failover_confirm_from.insert(lost_supernode.to_owned());
@@ -1484,21 +1495,42 @@ impl ConnectionManager {
             .any(|id| id.trim_end_matches('=') == target)
     }
 
-    pub(super) async fn send_room_join(&mut self, supernode_id: &str, room_id: &str) {
-        let route = self.live_room_route(supernode_id);
+    pub(super) async fn send_room_join(&mut self, supernode_id: &str, room_id: &str) -> bool {
+        if self.queue_room_join(supernode_id, room_id).await {
+            return true;
+        }
+        self.local_join_failed(supernode_id, room_id);
+        false
+    }
+
+    pub(super) fn local_join_failed(&mut self, node: &str, room: &str) {
+        self.pending_room_join_retries
+            .remove(&(node.to_owned(), room.to_owned()));
+        if self.current_room_id == room && self.join_keeps_voice_host(node, room) {
+            self.current_room_id.clear();
+            self.current_supernode_id.clear();
+        }
+        self.emit_event(ConnectionEvent::RoomJoinRejected {
+            supernode_id: node.to_owned(),
+            room_id: room.to_owned(),
+            reason: "join_failed".to_owned(),
+        });
+    }
+
+    async fn queue_room_join(&mut self, supernode_id: &str, room_id: &str) -> bool {
+        // An unknown host must not fall through to the peer fan-out path.
+        let Some(route) = self.resolve_supernode_ws_target(supernode_id) else {
+            return false;
+        };
         // Keep the microphone on the node that will process this join when it
         // is the room we are already in. A join for another cluster's
         // `default` must not retarget it: that id is shared, and the rooms
         // are not. Sidebar rows stay keyed under the cluster representative.
         let in_this_room =
             self.current_room_id == room_id && self.join_keeps_voice_host(supernode_id, room_id);
-        if self.current_room_id.is_empty() || in_this_room {
-            self.current_supernode_id = route.clone();
-            self.current_room_id = room_id.to_owned();
-        }
         let sender = self.identity.public_id();
         let mut msg = SignalingMessage::new(MessageType::SfuJoin, sender.clone());
-        msg.target = Some(route);
+        msg.target = Some(route.clone());
         msg.payload
             .insert("room_id".to_owned(), Value::String(room_id.to_owned()));
         msg.payload
@@ -1509,20 +1541,28 @@ impl ConnectionManager {
         // Attach Space proof-based admission creds carried by the invite we used
         // to reach this room (single-use), so the supernode can admit + materialize
         // it by proof on any cluster member. Absent → legacy ACL applies.
-        if let Some((root, proof, grant)) = self.pending_join_space_creds.remove(room_id) {
+        if let Some((root, proof, grant)) = self.pending_join_space_creds.get(room_id) {
             for (key, text) in [
                 ("space_root", root),
                 ("space_proof", proof),
                 ("space_grant", grant),
             ] {
                 if !text.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if let Ok(v) = serde_json::from_str::<Value>(text) {
                         msg.payload.insert(key.to_owned(), v);
                     }
                 }
             }
         }
-        self.dispatch_outbound(msg).await;
+        if !self.dispatch_outbound(msg).await {
+            return false;
+        }
+        self.pending_join_space_creds.remove(room_id);
+        if self.current_room_id.is_empty() || in_this_room {
+            self.current_supernode_id = route;
+            self.current_room_id = room_id.to_owned();
+        }
+        true
     }
 
     /// Announce a signed Space root to `supernode_id` (authenticated room-set
@@ -1673,7 +1713,17 @@ impl ConnectionManager {
             self.pending_private_room_subscribes
                 .insert(format!("{supernode_id}:{room_id}"));
         }
-        self.send_room_invite(&route, room_id, invite_token).await;
+        if !self.send_room_invite(&route, room_id, invite_token).await {
+            for node in [route.as_str(), supernode_id] {
+                self.pending_private_room_subscribes
+                    .remove(&room_scope_key(node, room_id));
+            }
+            self.emit_event(ConnectionEvent::RoomJoinRejected {
+                supernode_id: supernode_id.to_owned(),
+                room_id: room_id.to_owned(),
+                reason: "join_failed".to_owned(),
+            });
+        }
     }
 
     pub(super) async fn send_room_unsubscribe(&mut self, supernode_id: &str, room_id: &str) {
@@ -1691,10 +1741,12 @@ impl ConnectionManager {
         supernode_id: &str,
         room_id: &str,
         invite_token: &str,
-    ) {
+    ) -> bool {
         // The voice room (`current_*`) is the caller's to set: a text-only
         // admission must not make this room the one an accepted invite joins.
-        let route = self.live_room_route(supernode_id);
+        let Some(route) = self.resolve_supernode_ws_target(supernode_id) else {
+            return false;
+        };
         let sender = self.identity.public_id();
         let mut msg = SignalingMessage::new(MessageType::SfuRoomInvite, sender.clone());
         msg.target = Some(route);
@@ -1724,7 +1776,7 @@ impl ConnectionManager {
                 }
             }
         }
-        self.dispatch_outbound(msg).await;
+        self.dispatch_outbound(msg).await
     }
 
     pub(super) async fn send_room_create(&mut self, req: RoomCreateRequest<'_>) {
@@ -2660,6 +2712,35 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn full_join_queue_rolls_back_voice_and_preserves_space_credentials() {
+        let mut c = client(Arc::new(Identity::generate()));
+        let tx = c.manager.supernodes[HOST].send_tx.clone();
+        while tx.try_send(Message::Ping(Vec::new())).is_ok() {}
+        c.manager.test_set_room(HOST, ROOM);
+        c.manager
+            .pending_join_space_creds
+            .insert(ROOM.into(), ("{}".into(), "{}".into(), "{}".into()));
+        assert!(!c.manager.send_room_join(HOST, ROOM).await);
+        assert_eq!(
+            c.manager.test_current_room(),
+            (String::new(), String::new())
+        );
+        assert!(
+            matches!(c._events.try_recv(), Ok(ConnectionEvent::RoomJoinRejected { reason, .. }) if reason == "join_failed")
+        );
+        assert!(c.manager.pending_join_space_creds.contains_key(ROOM));
+        while c.outgoing.try_recv().is_ok() {}
+        assert!(c.manager.send_room_join(HOST, ROOM).await);
+        assert!(!c.manager.pending_join_space_creds.contains_key(ROOM));
+        let Message::Text(json) = c.outgoing.try_recv().unwrap() else {
+            panic!("missing join")
+        };
+        let msg = SignalingMessage::from_json(&json).unwrap();
+        assert_eq!(msg.msg_type, MessageType::SfuJoin);
+        assert!(msg.payload.contains_key("space_proof"));
+    }
+
     /// Two identities whose ids order deterministically, so the first is always
     /// the one `is_elected_keyer` picks.
     fn ordered_pair() -> (Arc<Identity>, Arc<Identity>) {
@@ -3478,6 +3559,7 @@ mod failover_tests {
         manager.test_set_room(&lost, ROOM);
         manager
             .handle_internal_event(InternalEvent::WsDisconnected {
+                generation: 0,
                 peer_id: lost.clone(),
             })
             .await;
@@ -3522,6 +3604,7 @@ mod failover_tests {
         let _ = failed_over(&mut events);
         manager
             .handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
                 peer_id: lost.clone(),
             })
             .await;
@@ -3536,12 +3619,22 @@ mod failover_tests {
     #[tokio::test]
     async fn a_returning_sibling_resumes_the_room_while_it_is_still_selected() {
         let (_profile, mut manager, mut events, lost, sibling) = cold_wait().await;
+        // The cold fixture dropped both writers' receivers. Install a live one.
+        let mut wire = manager.test_add_supernode_session(&sibling);
         let _ = failed_over(&mut events);
         manager
             .handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
                 peer_id: sibling.clone(),
             })
             .await;
+        assert!(
+            std::iter::from_fn(|| wire.try_recv().ok()).any(|frame| frame
+                .to_text()
+                .ok()
+                .and_then(|text| SignalingMessage::from_json(text).ok())
+                .is_some_and(|msg| msg.msg_type == MessageType::SfuJoin))
+        );
         assert_eq!(
             manager.test_current_room(),
             (sibling.clone(), ROOM.to_owned())
@@ -3554,7 +3647,10 @@ mod failover_tests {
 
         // The node we lost comes back after the sibling already took the room.
         manager
-            .handle_internal_event(InternalEvent::WsConnected { peer_id: lost })
+            .handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
+                peer_id: lost,
+            })
             .await;
         assert_eq!(manager.test_current_room(), (sibling, ROOM.to_owned()));
         assert!(failed_over(&mut events).is_empty());
@@ -3577,6 +3673,7 @@ mod failover_tests {
         let _ = failed_over(&mut events);
         manager
             .handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
                 peer_id: lost.clone(),
             })
             .await;
@@ -3595,7 +3692,10 @@ mod failover_tests {
         manager.failover_confirm_from.insert(sibling);
         manager.test_set_room("node-b", ROOM);
         manager
-            .handle_internal_event(InternalEvent::WsConnected { peer_id: lost })
+            .handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
+                peer_id: lost,
+            })
             .await;
         assert_eq!(
             manager.test_current_room(),

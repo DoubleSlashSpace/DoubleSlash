@@ -108,12 +108,13 @@ enum WsSessionEnd {
 pub(super) async fn supernode_ws_task(
     identity: Arc<Identity>,
     device_id: Option<doubleslash_features::DeviceId>,
-    peer_id: String,
+    session: (String, u64),
     candidates: Arc<Mutex<Vec<String>>>,
     mut send_rx: mpsc::Receiver<WsMessage>,
     internal_tx: mpsc::Sender<InternalEvent>,
     reconnect_now: Arc<Notify>,
 ) {
+    let (peer_id, generation) = session;
     let initial_empty = candidates
         .lock()
         .map(|list| list.is_empty())
@@ -165,7 +166,7 @@ pub(super) async fn supernode_ws_task(
             let mut established = false;
             let outcome = connect_and_run_ws(
                 (&identity, device_id),
-                &peer_id,
+                (&peer_id, generation),
                 ws_url,
                 &mut send_rx,
                 &internal_tx,
@@ -181,6 +182,7 @@ pub(super) async fn supernode_ws_task(
                     );
                     let _ = internal_tx
                         .send(InternalEvent::WsDisconnected {
+                            generation,
                             peer_id: peer_id.clone(),
                         })
                         .await;
@@ -193,6 +195,7 @@ pub(super) async fn supernode_ws_task(
                     );
                     let _ = internal_tx
                         .send(InternalEvent::WsDisconnected {
+                            generation,
                             peer_id: peer_id.clone(),
                         })
                         .await;
@@ -208,6 +211,7 @@ pub(super) async fn supernode_ws_task(
                     );
                     let _ = internal_tx
                         .send(InternalEvent::WsDisconnected {
+                            generation,
                             peer_id: peer_id.clone(),
                         })
                         .await;
@@ -222,6 +226,7 @@ pub(super) async fn supernode_ws_task(
                     warn!("Supernode {} WebSocket error on {ws_url}: {e}", peer_id);
                     let _ = internal_tx
                         .send(InternalEvent::WsDisconnected {
+                            generation,
                             peer_id: peer_id.clone(),
                         })
                         .await;
@@ -356,9 +361,21 @@ async fn wait_before_retry(delay: Duration, reconnect_now: &Notify) {
     }
 }
 
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn bounded_write<T, E>(
+    write: impl std::future::Future<Output = Result<T, E>>,
+    limit: Duration,
+) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    Ok(tokio::time::timeout(limit, write).await??)
+}
+
 async fn connect_and_run_ws(
     endpoint: (&Identity, Option<doubleslash_features::DeviceId>),
-    peer_id: &str,
+    session: (&str, u64),
     ws_url: &str,
     send_rx: &mut mpsc::Receiver<WsMessage>,
     internal_tx: &mpsc::Sender<InternalEvent>,
@@ -369,6 +386,7 @@ async fn connect_and_run_ws(
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+    let (peer_id, generation) = session;
     let mut request = ws_url.into_client_request()?;
     if endpoint.1.is_some() {
         request.headers_mut().insert(
@@ -386,7 +404,7 @@ async fn connect_and_run_ws(
         Err(error) => {
             if endpoint.1.is_some() && matches!(&error, tokio_tungstenite::tungstenite::Error::Protocol(
                 tokio_tungstenite::tungstenite::error::ProtocolError::SecWebSocketSubProtocolError(_))) {
-                let _ = internal_tx.send(InternalEvent::DeviceRoutingUnsupported { peer_id: peer_id.to_owned() }).await;
+                let _ = internal_tx.send(InternalEvent::DeviceRoutingUnsupported { generation, peer_id: peer_id.to_owned() }).await;
             }
             return Err(Box::new(error));
         }
@@ -398,9 +416,10 @@ async fn connect_and_run_ws(
             .and_then(|value| value.to_str().ok())
             != Some(doubleslash_features::device::DEVICE_WEBSOCKET_PROTOCOL)
     {
-        let _ = ws_stream.close(None).await;
+        let _ = bounded_write(ws_stream.close(None), WRITE_TIMEOUT).await;
         let _ = internal_tx
             .send(InternalEvent::DeviceRoutingUnsupported {
+                generation,
                 peer_id: peer_id.to_owned(),
             })
             .await;
@@ -409,116 +428,113 @@ async fn connect_and_run_ws(
     info!("WebSocket open to supernode {}", peer_id);
     let (mut ws_sink, mut ws_stream) = ws_stream.split();
 
-    // Send HELLO with a fresh challenge, then hold the session back until the
-    // node signs it. The address came from an invite, DNS or DDDNS, and none
-    // of those proves who answers; without this the client would replay rooms
-    // and invite tokens to whatever listens there.
-    let challenge = new_hello_challenge();
-    let hello = build_hello(endpoint.0, endpoint.1, &challenge)?;
-    ws_sink.send(WsMessage::Text(hello)).await?;
-    let early = await_hello_proof(&mut ws_stream, peer_id, &challenge).await?;
-    info!("Supernode {} proved its identity", peer_id);
+    // Keep the handover notification armed even inside a stalled write or proof wait.
+    let session = async {
+        // Send HELLO with a fresh challenge, then hold the session back until the
+        // node signs it. The address came from an invite, DNS or DDDNS, and none
+        // of those proves who answers; without this the client would replay rooms
+        // and invite tokens to whatever listens there.
+        let challenge = new_hello_challenge();
+        let hello = build_hello(endpoint.0, endpoint.1, &challenge)?;
+        bounded_write(ws_sink.send(WsMessage::Text(hello)), WRITE_TIMEOUT).await?;
+        let early = await_hello_proof(&mut ws_stream, peer_id, &challenge).await?;
+        info!("Supernode {} proved its identity", peer_id);
 
-    *established = true;
-    let _ = internal_tx
-        .send(InternalEvent::WsConnected {
-            peer_id: peer_id.to_owned(),
-        })
-        .await;
-    for msg in early {
+        *established = true;
         let _ = internal_tx
-            .send(InternalEvent::WsSignalingMessage {
-                supernode_id: peer_id.to_owned(),
-                msg,
+            .send(InternalEvent::WsConnected {
+                generation,
+                peer_id: peer_id.to_owned(),
             })
             .await;
-    }
+        for msg in early {
+            let _ = internal_tx
+                .send(InternalEvent::WsSignalingMessage {
+                    generation,
+                    supernode_id: peer_id.to_owned(),
+                    msg,
+                })
+                .await;
+        }
 
-    // I/O loop
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_S));
-    // Delay, not Burst: after a stall we want one ping, not a catch-up volley.
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let idle_deadline = tokio::time::sleep(READ_IDLE_TIMEOUT);
-    tokio::pin!(idle_deadline);
-    // Held across iterations. A `notified()` future created inside `select!`
-    // is dropped when another branch wins, and that drop eats a permit that
-    // already arrived. The ping interval's first tick is immediate, so a
-    // network-change signal in that window would otherwise wait out the idle
-    // deadline.
-    let network_changed = reconnect_now.notified();
-    tokio::pin!(network_changed);
+        // I/O loop
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(PING_INTERVAL_S));
+        // Delay, not Burst: after a stall we want one ping, not a catch-up volley.
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_deadline = tokio::time::sleep(READ_IDLE_TIMEOUT);
+        tokio::pin!(idle_deadline);
 
-    loop {
-        tokio::select! {
-            // Outbound — `None` means the manager dropped send_tx (teardown).
-            msg = send_rx.recv() => {
-                match msg {
-                    Some(msg) => {
-                        ws_sink.send(msg).await?;
-                    }
-                    None => {
-                        let _ = ws_sink.send(WsMessage::Close(None)).await;
-                        return Ok(WsSessionEnd::ChannelClosed);
-                    }
-                }
-            }
-
-            // Inbound
-            msg = ws_stream.next() => {
-                // Any frame at all — Text, Pong, or the supernode's own Ping —
-                // proves the path still carries traffic in our direction.
-                idle_deadline
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + READ_IDLE_TIMEOUT);
-                match msg {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        match serde_json::from_str::<SignalingMessage>(&text) {
-                            Ok(sm) => {
-                                // Awaited send: inbound signaling must not be
-                                // silently dropped when the manager is busy —
-                                // backpressure the socket read instead.
-                                let _ = internal_tx
-                                    .send(InternalEvent::WsSignalingMessage {
-                                        supernode_id: peer_id.to_owned(),
-                                        msg: sm,
-                                    })
-                                    .await;
-                            }
-                            Err(e) => {
-                                debug!("Ignoring non-signaling WS message: {}", e);
-                            }
+        loop {
+            tokio::select! {
+                // Outbound — `None` means the manager dropped send_tx (teardown).
+                msg = send_rx.recv() => {
+                    match msg {
+                        Some(msg) => {
+                            bounded_write(ws_sink.send(msg), WRITE_TIMEOUT).await?;
+                        }
+                        None => {
+                            let _ = bounded_write(ws_sink.send(WsMessage::Close(None)), WRITE_TIMEOUT).await;
+                            return Ok(WsSessionEnd::ChannelClosed);
                         }
                     }
-                    Some(Ok(WsMessage::Close(_))) | None => {
-                        return Ok(WsSessionEnd::RemoteClosed);
-                    }
-                    Some(Ok(_)) => {} // binary, ping, pong — ignore
-                    Some(Err(e)) => {
-                        return Err(Box::new(e));
+                }
+
+                // Inbound
+                msg = ws_stream.next() => {
+                    // Any frame at all — Text, Pong, or the supernode's own Ping —
+                    // proves the path still carries traffic in our direction.
+                    idle_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + READ_IDLE_TIMEOUT);
+                    match msg {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            match serde_json::from_str::<SignalingMessage>(&text) {
+                                Ok(sm) => {
+                                    // Awaited send: inbound signaling must not be
+                                    // silently dropped when the manager is busy —
+                                    // backpressure the socket read instead.
+                                    let _ = internal_tx
+                                        .send(InternalEvent::WsSignalingMessage { generation,
+                                            supernode_id: peer_id.to_owned(),
+                                            msg: sm,
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    debug!("Ignoring non-signaling WS message: {}", e);
+                                }
+                            }
+                        }
+                        Some(Ok(WsMessage::Close(_))) | None => {
+                            return Ok(WsSessionEnd::RemoteClosed);
+                        }
+                        Some(Ok(_)) => {} // binary, ping, pong — ignore
+                        Some(Err(e)) => {
+                            return Err(Box::<dyn std::error::Error + Send + Sync>::from(e));
+                        }
                     }
                 }
-            }
 
-            // Keepalive
-            _ = ping_interval.tick() => {
-                ws_sink.send(WsMessage::Ping(vec![])).await?;
-            }
+                // Keepalive
+                _ = ping_interval.tick() => {
+                    bounded_write(ws_sink.send(WsMessage::Ping(vec![])), WRITE_TIMEOUT).await?;
+                }
 
-            // Liveness. See READ_IDLE_TIMEOUT: this is the only thing that
-            // rescues a socket stranded on a network we no longer have.
-            _ = &mut idle_deadline => {
-                return Err(format!(
-                    "no traffic from supernode {peer_id} for {READ_IDLE_TIMEOUT:?} — link presumed dead"
-                )
-                .into());
-            }
+                // Liveness. See READ_IDLE_TIMEOUT: this is the only thing that
+                // rescues a socket stranded on a network we no longer have.
+                _ = &mut idle_deadline => {
+                    return Err(format!(
+                        "no traffic from supernode {peer_id} for {READ_IDLE_TIMEOUT:?} — link presumed dead"
+                    )
+                    .into());
+                }
 
-            // The platform told us the network moved. Do not wait for the
-            // deadline above; the current socket is already worthless.
-            _ = &mut network_changed => {
-                return Ok(WsSessionEnd::NetworkChanged);
             }
         }
+    };
+    tokio::select! {
+        _ = reconnect_now.notified() => Ok(WsSessionEnd::NetworkChanged),
+        result = session => result,
     }
 }
 
@@ -657,6 +673,15 @@ mod tests {
     use tokio_tungstenite::accept_async;
 
     #[tokio::test]
+    async fn stalled_write_expires() {
+        let stalled = std::future::pending::<Result<(), std::io::Error>>();
+        let err = bounded_write(stalled, Duration::from_millis(10))
+            .await
+            .unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+    }
+
+    #[tokio::test]
     async fn an_ip_hint_is_dialed_unchanged() {
         let url = "ws://127.0.0.1:34935";
         assert_eq!(dial_targets_for(url).await, vec![url.to_owned()]);
@@ -685,7 +710,7 @@ mod tests {
         let mut established = false;
         let result = connect_and_run_ws(
             (&identity, Some(doubleslash_features::DeviceId([1; 32]))),
-            "old-node",
+            ("old-node", 0),
             &url,
             &mut outbound,
             &events,
@@ -819,6 +844,24 @@ mod tests {
         (format!("ws://{addr}"), accepted_rx)
     }
 
+    #[tokio::test]
+    async fn handover_interrupts_a_pending_proof() {
+        let (url, mut accepted) = serve_as(
+            ServerBehaviour::Silent,
+            node_identity(),
+            ProofBehaviour::None,
+        )
+        .await;
+        let (_events, reconnect, _send, task) = spawn_task(&url);
+        assert!(accepted.recv().await.is_some());
+        reconnect.notify_one();
+        assert!(tokio::time::timeout(HELLO_PROOF_TIMEOUT, accepted.recv())
+            .await
+            .expect("redial before proof timeout")
+            .is_some());
+        task.abort();
+    }
+
     /// A socket is reported connected only once the node signs our challenge.
     /// Each of these answers means the address is not that node, or is an
     /// older one, and the session must never come up.
@@ -905,7 +948,7 @@ mod tests {
         let task = tokio::spawn(supernode_ws_task(
             Arc::new(Identity::generate()),
             None,
-            node_identity().public_id(),
+            (node_identity().public_id(), 0),
             Arc::new(Mutex::new(vec![url.to_owned()])),
             send_rx,
             internal_tx,

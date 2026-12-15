@@ -67,7 +67,12 @@ async fn portal_fetch_wait_does_not_block_relay_events() {
     );
     context
         .cm
+        .spawn_relay_client_connect("supernode".into(), "127.0.0.1".into(), 1, false);
+    let generation = context.cm.test_dial_generation("supernode");
+    context
+        .cm
         .handle_internal_event(super::internal::InternalEvent::RelayClientReady {
+            generation,
             supernode_id: "supernode".into(),
             client: None,
         })
@@ -3372,6 +3377,89 @@ mod network_handover {
     }
 
     #[tokio::test]
+    async fn stale_socket_events_cannot_replace_or_disconnect_current_session() {
+        let mut t = harness::test_cm();
+        let _ws = t.cm.test_add_supernode_session(NODE);
+        t.cm.test_set_room(NODE, ROOM);
+        t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            peer_id: NODE.into(),
+            generation: 1,
+        })
+        .await;
+        assert_eq!(t.cm.test_current_room(), (NODE.to_owned(), ROOM.to_owned()));
+        t.cm.remove_supernode(NODE).await;
+        t.cm.handle_internal_event(InternalEvent::WsConnected {
+            peer_id: NODE.into(),
+            generation: 0,
+        })
+        .await;
+        assert!(
+            !std::iter::from_fn(|| t.events.try_recv().ok()).any(|event| matches!(
+                event,
+                crate::connection_manager::ConnectionEvent::SupernodeConnected(_)
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn late_relay_completion_closes_only_the_obsolete_connection() {
+        let (relay, _remote, _endpoints) = relay_pair().await;
+        let mut t = harness::test_cm();
+        let _ws = t.cm.test_add_supernode_session(NODE);
+        t.cm.spawn_relay_client_connect(NODE.into(), "127.0.0.1".into(), 1, false);
+        let generation = t.cm.test_dial_generation(NODE);
+        t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            peer_id: NODE.into(),
+            generation: 0,
+        })
+        .await;
+        assert_eq!(t.cm.test_relay_connects_in_flight(), 0);
+        t.cm.spawn_relay_client_connect(NODE.into(), "127.0.0.1".into(), 1, false);
+        let current = t.cm.test_dial_generation(NODE);
+        t.cm.handle_internal_event(InternalEvent::RelayClientReady {
+            supernode_id: NODE.into(),
+            generation,
+            client: Some(relay.clone()),
+        })
+        .await;
+        assert!(!relay.is_alive());
+        assert!(!t.cm.test_has_relay(NODE));
+        assert_eq!(current, t.cm.test_dial_generation(NODE));
+    }
+
+    #[tokio::test]
+    async fn full_grant_during_guest_dial_opens_full_signaling_on_new_target() {
+        let mut t = harness::test_cm();
+        let _ws = t.cm.test_add_supernode_session(NODE);
+        let server = make_quic_endpoint(&SigningKey::from_bytes(&[73; 32]), 0).unwrap();
+        t.cm.spawn_relay_client_connect(NODE.into(), "127.0.0.1".into(), 1, true);
+        let generation = t.cm.test_dial_generation(NODE);
+        t.cm.spawn_relay_client_connect(
+            NODE.into(),
+            "127.0.0.1".into(),
+            server.local_addr().unwrap().port(),
+            false,
+        );
+        assert_eq!(generation, t.cm.test_dial_generation(NODE));
+        t.cm.handle_internal_event(InternalEvent::RelayClientReady {
+            supernode_id: NODE.into(),
+            generation,
+            client: None,
+        })
+        .await;
+        assert_ne!(generation, t.cm.test_dial_generation(NODE));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let _streams = conn.accept_bi().await.unwrap();
+            while !t.cm.test_has_relay(NODE) {
+                t.cm.test_handle_next_internal_event().await;
+            }
+        })
+        .await
+        .expect("full relay did not open signaling");
+    }
+
+    #[tokio::test]
     async fn a_websocket_drop_during_a_move_keeps_the_room_and_rejoins_on_return() {
         let mut t = harness::test_cm();
         let mut ws = t.cm.test_add_supernode_session(NODE);
@@ -3379,6 +3467,7 @@ mod network_handover {
 
         t.cm.handle_network_changed();
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3390,6 +3479,7 @@ mod network_handover {
 
         harness::drain_ws(&mut ws);
         t.cm.handle_internal_event(InternalEvent::WsConnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3412,11 +3502,13 @@ mod network_handover {
 
         t.cm.handle_network_changed();
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
         harness::drain_ws(&mut ws);
         t.cm.handle_internal_event(InternalEvent::WsConnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3445,6 +3537,7 @@ mod network_handover {
 
         t.cm.handle_network_changed();
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3452,6 +3545,7 @@ mod network_handover {
 
         harness::drain_ws(&mut ws_a);
         t.cm.handle_internal_event(InternalEvent::WsConnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3478,6 +3572,7 @@ mod network_handover {
         t.cm.test_set_room(NODE, ROOM);
 
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3495,6 +3590,7 @@ mod network_handover {
 
         t.cm.handle_network_changed();
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3526,6 +3622,7 @@ mod network_handover {
 
         t.cm.handle_network_changed();
         t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+            generation: 0,
             peer_id: NODE.to_owned(),
         })
         .await;
@@ -3555,6 +3652,7 @@ mod network_handover {
 
             t.cm.handle_network_changed();
             t.cm.handle_internal_event(InternalEvent::WsDisconnected {
+                generation: 0,
                 peer_id: NODE.to_owned(),
             })
             .await;
@@ -3572,6 +3670,7 @@ mod network_handover {
                 .expect("the node's datagram never arrived");
             }
             t.cm.handle_internal_event(InternalEvent::WsConnected {
+                generation: 0,
                 peer_id: NODE.to_owned(),
             })
             .await;

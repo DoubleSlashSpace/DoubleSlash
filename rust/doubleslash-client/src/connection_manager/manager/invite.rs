@@ -790,9 +790,6 @@ impl ConnectionManager {
         // may carry a ws relay hint for NAT traversal — that must not register
         // them in the Rooms sidebar or key a WS session under their identity.
         if is_supernode && !dial_hints.is_empty() {
-            if let Some(sn) = self.supernodes.remove(&inviter_identity_pub) {
-                sn.ws_task.abort();
-            }
             self.connect_supernode_ws(inviter_identity_pub.clone(), dial_hints)
                 .await;
         }

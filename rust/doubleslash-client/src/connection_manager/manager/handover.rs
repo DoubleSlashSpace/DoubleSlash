@@ -152,7 +152,9 @@ impl ConnectionManager {
         // Idempotent on the node when it kept us, which it does when the same
         // device's new WebSocket replaces the old one. If it let us go (its
         // side of the old socket failed first), this puts us back.
-        self.send_room_join(&node, &room_id).await;
+        if !self.send_room_join(&node, &room_id).await {
+            return;
+        }
         self.ensure_room_relay(&node).await;
         // A node that let us go has also forgotten our camera and the senders
         // we watch; it would forward everyone until told otherwise.

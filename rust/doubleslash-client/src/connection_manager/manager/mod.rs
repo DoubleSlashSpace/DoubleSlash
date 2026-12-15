@@ -159,7 +159,15 @@ pub use routing::should_fanout_peer_relay;
 
 pub use invite::ROOM_INVITE_TTL_SECS;
 
+struct RelayDial {
+    task: tokio::task::AbortHandle,
+    generation: u64,
+    portal_only: bool,
+    upgrade: Option<(String, u16)>,
+}
+
 pub struct ConnectionManager {
+    transport_generation: u64,
     identity: Arc<Identity>,
     device_id: Option<doubleslash_features::DeviceId>,
     room_device_rosters: HashMap<String, Vec<device_session::RoomEndpoint>>,
@@ -263,7 +271,7 @@ pub struct ConnectionManager {
     /// written into a socket the server already closed. Signaling rides the
     /// WebSocket and keeps working, which makes it look like everyone is
     /// present but no one can be heard.
-    relay_connects_in_flight: HashSet<String>,
+    relay_connects_in_flight: HashMap<String, RelayDial>,
     pending_portal_relays: HashMap<String, Vec<PortalRelayReply>>,
     /// Sliding-window replay guard for inbound signaling. Complements the
     /// timestamp freshness window by rejecting re-delivery of an already-seen
@@ -618,7 +626,8 @@ impl ConnectionManager {
             current_supernode_id: String::new(),
             chat_active_rooms: HashSet::new(),
             quic_relays: HashMap::new(),
-            relay_connects_in_flight: HashSet::new(),
+            transport_generation: 0,
+            relay_connects_in_flight: HashMap::new(),
             pending_portal_relays: HashMap::new(),
             replay_guard: ReplayGuard::new(Self::MAX_MESSAGE_AGE_SECS),
             transport_stats: HashMap::new(),
@@ -770,6 +779,7 @@ impl ConnectionManager {
         self.supernodes.insert(
             supernode_id.to_owned(),
             SupernodeSession {
+                generation: 0,
                 peer_id: supernode_id.to_owned(),
                 ws_url: "ws://test.invalid:34935".to_owned(),
                 ws_candidates: Arc::new(std::sync::Mutex::new(vec![
@@ -895,7 +905,11 @@ impl ConnectionManager {
         );
     }
 
-    /// Test-only: number of relay dials spawned but not yet resolved.
+    #[cfg(test)]
+    pub(super) fn test_dial_generation(&self, node: &str) -> u64 {
+        self.relay_connects_in_flight[node].generation
+    }
+
     #[cfg(test)]
     pub(super) fn test_relay_connects_in_flight(&self) -> usize {
         self.relay_connects_in_flight.len()
@@ -1265,13 +1279,16 @@ impl ConnectionManager {
                             // Nothing buffered or remembered from a previous
                             // room describes this one; see `Reassembler::clear`.
                             self.video_reassembler.clear();
-                            // Voice join also receives room chat while present.
-                            self.chat_active_rooms
-                                .insert(room_scope_key(&supernode_id, &room_id));
-                            self.send_room_join(&supernode_id, &room_id).await;
+                            if !self.send_room_join(&supernode_id, &room_id).await {
+                                continue;
+                            }
+                            self.chat_active_rooms.insert(room_scope_key(&supernode_id, &room_id));
+                            // The join is on the wire first. The subscribe that
+                            // follows names this room, including an empty watch
+                            // set the UI published before the room existed.
+                            self.resend_video_subscriptions().await;
                             // Establish a QUIC relay session for low-latency room
-                            // audio (datagrams instead of WS). Harmless if it
-                            // never arrives — send_room_audio falls back to WS.
+                            // audio (datagrams instead of WS).
                             self.ensure_room_relay(&supernode_id).await;
                         }
                         ConnectionCommand::JoinRoomWithInvite { supernode_id, room_id, invite_token } => {
@@ -1283,18 +1300,14 @@ impl ConnectionManager {
                             self.current_supernode_id = route.clone();
                             self.current_room_id = room_id.clone();
                             self.video_reassembler.clear();
-                            let key = format!("{route}:{room_id}");
-                            self.chat_active_rooms
-                                .insert(room_scope_key(&route, &room_id));
-                            self.pending_private_room_joins.insert(key);
-                            // Also remember under the UI/host id so a race with
-                            // pad variants still matches.
-                            if route != supernode_id {
-                                self.pending_private_room_joins
-                                    .insert(format!("{supernode_id}:{room_id}"));
+                            if !self.send_room_invite(&route, &room_id, &invite_token).await {
+                                self.local_join_failed(&route, &room_id);
+                                continue;
                             }
-                            self.send_room_invite(&route, &room_id, &invite_token)
-                                .await;
+                            self.chat_active_rooms.insert(room_scope_key(&route, &room_id));
+                            for node in [&route, &supernode_id] {
+                                self.pending_private_room_joins.insert(room_scope_key(node, &room_id));
+                            }
                             self.ensure_room_relay(&route).await;
                         }
                         ConnectionCommand::LeaveRoom {
@@ -1932,7 +1945,11 @@ impl ConnectionManager {
         let identity = Arc::clone(&self.identity);
         let internal_tx = self.internal_tx.clone();
         let (send_tx, send_rx) = mpsc::channel::<WsMessage>(64);
-        let peer_id_clone = peer_id.clone();
+        if let Some(old) = self.supernodes.remove(&peer_id) {
+            old.ws_task.abort();
+            self.invalidate_relay(&peer_id);
+        }
+        let generation = self.next_transport_generation();
         let reconnect_now = Arc::new(Notify::new());
 
         // Spawn a dedicated task for this supernode connection
@@ -1940,7 +1957,7 @@ impl ConnectionManager {
         let ws_task = tokio::spawn(supernode_ws_task(
             identity,
             self.device_id,
-            peer_id_clone,
+            (peer_id.clone(), generation),
             Arc::clone(&ws_candidates),
             send_rx,
             internal_tx,
@@ -1950,6 +1967,7 @@ impl ConnectionManager {
         self.supernodes.insert(
             peer_id.clone(),
             SupernodeSession {
+                generation,
                 peer_id,
                 ws_url,
                 ws_candidates,
@@ -1959,6 +1977,21 @@ impl ConnectionManager {
                 reconnect_now,
             },
         );
+    }
+
+    fn next_transport_generation(&mut self) -> u64 {
+        self.transport_generation = self.transport_generation.wrapping_add(1);
+        self.transport_generation
+    }
+
+    fn invalidate_relay(&mut self, node: &str) {
+        if let Some(dial) = self.relay_connects_in_flight.remove(node) {
+            dial.task.abort();
+        }
+        self.pending_portal_relays.remove(node);
+        if let Some(old) = self.quic_relays.remove(node) {
+            old.close();
+        }
     }
 
     pub(super) async fn remove_supernode(&mut self, supernode_id: &str) {
@@ -1977,7 +2010,7 @@ impl ConnectionManager {
             sn.ws_task.abort();
             let _ = sn.send_tx.try_send(WsMessage::Close(None));
         }
-        self.quic_relays.remove(supernode_id);
+        self.invalidate_relay(supernode_id);
         info!(
             "Supernode removed from trust store: {}",
             &supernode_id[..8.min(supernode_id.len())]
@@ -2020,6 +2053,33 @@ impl ConnectionManager {
     }
 
     pub(super) async fn handle_internal_event(&mut self, event: InternalEvent) {
+        // Aborting a replaced task cannot recall events already in the queue.
+        match &event {
+            InternalEvent::WsConnected {
+                peer_id,
+                generation,
+            }
+            | InternalEvent::WsDisconnected {
+                peer_id,
+                generation,
+            }
+            | InternalEvent::DeviceRoutingUnsupported {
+                peer_id,
+                generation,
+            }
+            | InternalEvent::WsSignalingMessage {
+                supernode_id: peer_id,
+                generation,
+                ..
+            } if self
+                .supernodes
+                .get(peer_id)
+                .is_none_or(|sn| sn.generation != *generation) =>
+            {
+                return
+            }
+            _ => {}
+        }
         match event {
             // ── QUIC events ──────────────────────────────────────────────────────────────
             InternalEvent::QuicConnected {
@@ -2268,7 +2328,7 @@ impl ConnectionManager {
                 }
             }
             // ── WebSocket events ──────────────────────────────────────────────────────
-            InternalEvent::WsConnected { peer_id } => {
+            InternalEvent::WsConnected { peer_id, .. } => {
                 if let Some(sn) = self.supernodes.get_mut(&peer_id) {
                     sn.connected = true;
                 }
@@ -2307,10 +2367,10 @@ impl ConnectionManager {
                     self.emit_room_invite_ready(&peer_id, &entry);
                 }
             }
-            InternalEvent::DeviceRoutingUnsupported { peer_id } => {
+            InternalEvent::DeviceRoutingUnsupported { peer_id, .. } => {
                 self.emit_event(ConnectionEvent::DeviceRoutingUnsupported { peer_id });
             }
-            InternalEvent::WsDisconnected { peer_id } => {
+            InternalEvent::WsDisconnected { peer_id, .. } => {
                 // Part of a network move: the voice room and a live relay stay,
                 // because QUIC follows the device to the new network.
                 let handing_over = self.hold_through_network_handover(&peer_id);
@@ -2352,7 +2412,7 @@ impl ConnectionManager {
                 let keep_relay =
                     handing_over && self.quic_relays.get(&peer_id).is_some_and(|r| r.is_alive());
                 if !keep_relay {
-                    self.quic_relays.remove(&peer_id);
+                    self.invalidate_relay(&peer_id);
                 }
                 self.emit_event(ConnectionEvent::SupernodeDisconnected(peer_id.clone()));
                 // Clustered supernode lost while hosting our room → fail over to a
@@ -2361,19 +2421,42 @@ impl ConnectionManager {
                     self.maybe_failover_to_cluster(&peer_id, &lost_room).await;
                 }
             }
-            InternalEvent::WsSignalingMessage { supernode_id, msg } => {
+            InternalEvent::WsSignalingMessage {
+                supernode_id, msg, ..
+            } => {
                 self.handle_inbound_from_supernode(supernode_id, msg).await;
             }
             InternalEvent::RelayClientReady {
+                generation,
                 supernode_id,
                 client,
             } => {
+                if self
+                    .relay_connects_in_flight
+                    .get(&supernode_id)
+                    .is_none_or(|dial| dial.generation != generation)
+                {
+                    if let Some(stale) = client {
+                        stale.close();
+                    }
+                    return;
+                }
+                let upgrade = self
+                    .relay_connects_in_flight
+                    .remove(&supernode_id)
+                    .and_then(|dial| dial.upgrade);
+                if let Some((host, port)) = upgrade {
+                    if let Some(guest) = client {
+                        guest.close();
+                    }
+                    self.spawn_relay_client_connect(supernode_id, host, port, false);
+                    return;
+                }
                 if let Some(waiters) = self.pending_portal_relays.remove(&supernode_id) {
                     for waiter in waiters {
                         let _ = waiter.send(client.clone());
                     }
                 }
-                self.relay_connects_in_flight.remove(&supernode_id);
                 match client {
                     Some(c) => {
                         info!(
@@ -2502,7 +2585,10 @@ impl ConnectionManager {
         // Checked before the endpoint setup below; the marker itself is only
         // taken once the dial is certain to be spawned, so a bailout here
         // cannot strand it.
-        if self.relay_connects_in_flight.contains(&supernode_id) {
+        if let Some(dial) = self.relay_connects_in_flight.get_mut(&supernode_id) {
+            if dial.portal_only && !portal_only {
+                dial.upgrade = Some((relay_host, relay_port));
+            }
             debug!(
                 "[relay] connect already in flight for {} — reusing it",
                 &supernode_id[..12.min(supernode_id.len())]
@@ -2517,15 +2603,15 @@ impl ConnectionManager {
             error!("[relay] QUIC endpoint missing after ensure_quic_endpoint");
             return;
         };
-        self.relay_connects_in_flight.insert(supernode_id.clone());
         let endpoint = endpoint.clone();
+        let generation = self.next_transport_generation();
         let internal_tx = self.internal_tx.clone();
         let relay_signaling_tx = self.relay_signaling_tx.clone();
         let relay_game_tx = self.relay_game_tx.clone();
         let relay_video_tx = self.relay_video_tx.clone();
         let relay_content_audio_tx = self.relay_content_audio_tx.clone();
         let sn_id_for_task = supernode_id.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let client = match QuicRelayClient::connect(
                 &endpoint,
                 sn_id_for_task.clone(),
@@ -2552,11 +2638,21 @@ impl ConnectionManager {
             };
             let _ = internal_tx
                 .send(InternalEvent::RelayClientReady {
+                    generation,
                     supernode_id: sn_id_for_task,
                     client,
                 })
                 .await;
         });
+        self.relay_connects_in_flight.insert(
+            supernode_id,
+            RelayDial {
+                task: task.abort_handle(),
+                generation,
+                portal_only,
+                upgrade: None,
+            },
+        );
     }
 
     /// Ensure relay + `GameRelayJoin` for a portal game lobby.

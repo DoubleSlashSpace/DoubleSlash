@@ -1487,11 +1487,18 @@ impl ConnectionManager {
                     self.room_group_members.remove(&room_key);
                     self.room_voice_members.remove(&room_key);
                     self.forget_room_keys(&supernode_id, &room_id);
-                    self.send_room_join(&supernode_id, &room_id).await;
+                    let joined = self.send_room_join(&supernode_id, &room_id).await;
+                    if joined {
+                        self.resend_video_subscriptions().await;
+                    }
                     if self
                         .direct_fallback
                         .is_pending_room(&supernode_id, &room_id)
                     {
+                        if !joined {
+                            self.direct_fallback.cancel();
+                            return;
+                        }
                         // Temp direct-call fallback room: invite the call target
                         // and switch local audio to room mode. Deliberately no
                         // RoomCreated event — the temp room must not enter the
@@ -1559,7 +1566,13 @@ impl ConnectionManager {
                     } else if was_pending || self.current_room_id == room_id {
                         self.current_supernode_id = supernode_id.clone();
                         self.current_room_id = room_id.clone();
-                        self.send_room_join(&supernode_id, &room_id).await;
+                        if !self.send_room_join(&supernode_id, &room_id).await {
+                            return;
+                        }
+                        // Membership is the join just queued, so the watch set
+                        // — empty included — is the next message, not one the
+                        // node drops for arriving before we were admitted.
+                        self.resend_video_subscriptions().await;
                         // Counts follow from SfuMembers + post-join broadcast; a
                         // list request here often lands before SfuJoin completes.
                     } else {

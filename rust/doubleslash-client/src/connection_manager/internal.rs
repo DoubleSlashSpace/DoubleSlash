@@ -143,21 +143,26 @@ pub(super) enum InternalEvent {
         data: Vec<u8>,
     },
     WsConnected {
+        generation: u64,
         peer_id: String,
     },
     DeviceRoutingUnsupported {
+        generation: u64,
         peer_id: String,
     },
     WsDisconnected {
+        generation: u64,
         peer_id: String,
     },
     WsSignalingMessage {
+        generation: u64,
         /// Identity pubkey of the supernode that delivered this frame.
         supernode_id: String,
         msg: SignalingMessage,
     },
 
     RelayClientReady {
+        generation: u64,
         supernode_id: String,
         client: Option<Arc<QuicRelayClient>>,
     },
@@ -240,6 +245,7 @@ pub(super) mod drop_metrics {
 // ---------------------------------------------------------------------------
 
 pub(super) struct SupernodeSession {
+    pub generation: u64,
     pub(super) peer_id: String,
     pub(super) ws_url: String,
     /// Dial list the WebSocket task rotates through. The manager appends a
