@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
+#[cfg(windows)]
 use crate::platform::identity_instance_key;
 
 const INBOX_DIR: &str = "activation-inbox";
