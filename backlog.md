@@ -78,7 +78,24 @@ desktop and Android clients on direct and relayed paths, including a room pull,
 a slow transfer lasting over an hour, voice during transfer, and disconnect /
 retry and insufficient-disk failures. Boundary and streaming unit tests do not
 establish this live acceptance. Full-file hashing now runs off the manager loop
-on both sides; voice during a maximum-size send and receive is still unverified.
+on both sides. On 2026-12-14, during a room pull of a 4 GiB file that was still
+in progress, muting every mic but one: the sender's voice was barely audible
+and garbled, the downloader's was clearer, and the member not in the transfer
+was clean. Room voice and the file chunks shared that uplink. The client now
+keeps file chunks and completion frames off the uplink while voice frames are
+going out, and off the WebSocket while room voice is on it. That behavior is
+library-tested. It has not been retested on a live call, so voice during a
+maximum-size send and receive does not pass. The sender's percent is chunks
+handed to the connection and the receiver's is chunks stored. Those read 96% and 39% while the partial's length was already
+near the end of the file; the first missing chunk was 479, and the receiver
+asked for a resume from there. Lost chunks are not subtracted from the sender.
+The sharing client chooses how long a new download can start. The default is
+one hour, and a download already in progress keeps going while it makes
+progress. The clients in this run still treated that hour as a revoke. At
+22:03 UTC the sender refused the next resume of transfer 641cd9ea as
+revoked/expired, the receiver dropped the partial, and no file was published.
+The first missing chunk was 1145. That run does not pass. The 4 GiB room pull
+does not pass.
 
 ### Unified room member list and trust invites
 
@@ -160,7 +177,11 @@ Direct 1:1 voice is proven. Distinct-identity desktop/phone chat passed
 1. **Room voice in a private two-party room.** On 2026-12-12, the tester heard
    audio both ways between a Pixel 11 and the Windows nightly over the LAN
    relay after the desktop switched to Voice Activation. The sustained
-   60-second check remains open. [Recorded result](docs/ACCEPTANCE.md#results)
+   60-second check remains open. On 2026-12-14 the user joined that phone
+   (`com.doubleslash.client` 1.0.540.0) into private room "test it" on acdc
+   with desktop profiles A, B, and C (debug 1.0.546.0) and confirmed that video and audio are visible on both sides. §2 stays open: the APK is not the desktop commit,
+   the 60-second check was not timed, and screen-off, Doze, and handover were
+   not run. [Recorded result](docs/ACCEPTANCE.md#results)
 2. **Survive the background.** Doze, screen-off and Wi-Fi/cellular handover
    still need recorded phone acceptance. In the 2026-12-12 short Wi-Fi cut,
    the room node's WebSocket aborted about 650 ms before Android reported the
@@ -180,9 +201,28 @@ run on 2026-12-11 is recorded under [Results](docs/ACCEPTANCE.md#results):
 direct video, camera-off versus a stalled picture, and a camera held by another
 app were exercised on one machine. On 2026-12-12, a physical C270 frame survived
 VP9 encoding and private-room QUIC fan-out to two headless receivers. One kept
-receiving after the room rotated its key. Still open are the near-black camera
-tile, packaged two-camera fan-out, mid-join keyframe recovery, UDP-blocked
-fallback, missing-camera and encoder-less cases, and uplink throttling.
+receiving after the room rotated its key. A 2026-12-14 debug-client run
+(1.0.546.0, one Logi C270, profiles A, B, and C) is recorded under
+[Results](docs/ACCEPTANCE.md#results). The direct call showed the ceiling on
+one side and the HDR desktop on the other, and the local settings preview
+stayed the local camera. The 2026-12-11 near-black direct-call tile was not
+reproduced. Voice join now announces the watch set the UI already published,
+including an empty one, and a keyframe request is forwarded to the cluster
+node that has the sender. The 09:50 debug binary stored that set and still
+dropped the desktop's startup publish, because it arrives before unlock
+installs the command channel. On that binary C decoded frames before Watch.
+The 10:14:33 binary (63,029,760 bytes) holds the publish and flushes it at
+unlock. C then logged `subscribing to 0 sender(s)` at voice join, and its
+decode thread stayed down while A sent the C270 and B sent the HDR desktop.
+Watch subscribed C to both senders. One keyframe request followed, with no
+decoder rebuild. A shot 2.5 s after Watch showed both pictures. That is an
+upper bound from the click to the shot, not a sampled first-frame time, and
+there was no fourth member. The morning run's roughly 14 s screen recovery
+was the earlier binary, before this flush. 3.6 passed on that binary: ffmpeg held the C270, A showed
+`Camera unavailable.` with the `0xC00D3704` reason, and a later chosen stop
+returned the dock to `Share video` without that sentence. Still open: two
+physical cameras, a fourth member, unplugging the camera, an encoder-less
+build, and the elevated UDP-block and uplink-throttle cases.
 
 ### A/V sync on a real network
 
