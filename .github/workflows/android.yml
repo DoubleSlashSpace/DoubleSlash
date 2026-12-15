@@ -72,6 +72,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-linux-android
+          # The JNI clippy step below needs it; a pinned toolchain ships
+          # without clippy unless asked.
+          components: clippy
 
       - name: Cache Cargo registry + Android target dir
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -149,6 +152,9 @@ jobs:
           fi
           export ANDROID_HOME="$ANDROID_SDK_ROOT"
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          # The runner image points ANDROID_NDK_ROOT at its own default NDK;
+          # keep both on the pinned one so nothing builds against the other.
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           NDK_API="$(grep -E '^doubleslash\.ndkApi=' ../../android/gradle.properties | cut -d= -f2 | tr -d '[:space:]')"
           if [ -z "$NDK_API" ]; then
             echo "android/gradle.properties does not set doubleslash.ndkApi"

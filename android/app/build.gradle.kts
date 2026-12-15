@@ -132,6 +132,9 @@ fun registerCargoBuild(taskName: String, releaseProfile: Boolean) =
         // SDK path, so don't make the developer set them a second time.
         environment("ANDROID_HOME", android.sdkDirectory.absolutePath)
         environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+        // A stale ANDROID_NDK_ROOT (CI runners set one to their default NDK)
+        // makes cargo-ndk warn about the mismatch; pin it to the same NDK.
+        environment("ANDROID_NDK_ROOT", android.ndkDirectory.absolutePath)
         environment("DOUBLESLASH_VERSION", doubleslashProductVersion)
         environment("DOUBLESLASH_BUILD_NUMBER", doubleslashBuildNumber)
 
