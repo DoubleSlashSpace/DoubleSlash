@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 #[cfg(not(feature = "qt-ui"))]
 use doubleslash_client::{
-    agent_voice,
+    activation, agent_voice,
     call_controller::{self, CallController},
     chat_store::{self, ChatStore},
     connection_manager::{ConnectionCommand, ConnectionEvent, ConnectionManager},
@@ -238,9 +238,13 @@ async fn headless_main() {
     // The same profile must not run twice. The GUI path checks before the
     // window exists; headless launches (tests, scripts) stop here.
     if platform::claim_profile(&key_dir).is_err() {
+        if let Some(url) = activation::launch_invite_from_args() {
+            let _ = activation::deliver(&key_dir, &url);
+        }
         eprintln!("{}", platform::IDENTITY_ALREADY_RUNNING);
         std::process::exit(1);
     }
+    activation::note_launch_invite();
 
     // ------------------------------------------------------------------
     // Identity unlock
@@ -336,6 +340,11 @@ async fn headless_main() {
             let _ = cmd_tx.try_send(ConnectionCommand::AcceptInvite { invite_url });
         }
     }
+    let accept_tx = cmd_tx.clone();
+    activation::set_activation_sink(std::sync::Arc::new(move |invite_url| {
+        info!("Accepting an invite handed to this process");
+        let _ = accept_tx.try_send(ConnectionCommand::AcceptInvite { invite_url });
+    }));
 
     // ------------------------------------------------------------------
     // GitHub updater

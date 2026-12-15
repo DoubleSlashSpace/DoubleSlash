@@ -2130,6 +2130,13 @@ ApplicationWindow {
                     && !onboardingWizard.opened)
                 onboardingWizard.open()
         }
+        function onExternalInvite() {
+            if (root.visibility === Window.Minimized)
+                root.showNormal()
+            root.visible = true
+            root.raise()
+            root.requestActivate()
+        }
         function onSession_bannerChanged() {
             const txt = backend.session_banner
             if (txt === "Incorrect passphrase \u2014 try again.") {

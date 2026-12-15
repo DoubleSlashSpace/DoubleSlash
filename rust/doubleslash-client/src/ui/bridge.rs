@@ -205,6 +205,13 @@ pub mod ffi {
         #[rust_name = "trust_invite_result"]
         fn trustInviteResult(self: Pin<&mut AppBridge>, member_id: QString, error: QString);
 
+        /// A `doubleslash://` or `d://` invite was handed to this window, from
+        /// the command line or from a second process. The invite is accepted
+        /// on its own. The window comes forward so the result is visible.
+        #[qsignal]
+        #[rust_name = "external_invite"]
+        fn externalInvite(self: Pin<&mut AppBridge>);
+
         /// Emitted when a remote peer requests an audio call.
         #[qsignal]
         #[rust_name = "incoming_call"]
@@ -3004,6 +3011,22 @@ impl ffi::AppBridge {
         }
 
         self.as_mut().rust_mut().rt_thread = Some(rt_thread);
+
+        // A launch invite, or one a second process left in the inbox, is
+        // accepted on the Qt thread. The slot runs after this function
+        // returns, once the connection manager is polling.
+        {
+            let qt = self.qt_thread();
+            crate::activation::set_activation_sink(std::sync::Arc::new(move |url| {
+                let qt = qt.clone();
+                let _ = qt.queue(move |mut bridge: Pin<&mut ffi::AppBridge>| {
+                    bridge.as_mut().external_invite();
+                    if let Some(tx) = bridge.rust().conn_cmd_tx.as_ref() {
+                        let _ = tx.try_send(ConnectionCommand::AcceptInvite { invite_url: url });
+                    }
+                });
+            }));
+        }
 
         if ollama_is_available {
             info!("[plugins] x.ollama.v1 available (enabled in settings)");

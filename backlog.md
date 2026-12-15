@@ -39,7 +39,27 @@ installed Store package are still open:
   running (the link reaches the running window and the second process exits,
   keeping the profile lock). Repeat with the portable/GitHub build also
   installed: it registers the same scheme in the registry, the package through
-  its manifest, and which one Windows opens is unverified.
+  its manifest, and which one Windows opens has to be checked on that machine.
+  On 2026-12-13, with Store `1.0.546.0` running and the nightly of the same
+  version installed, `doubleslash://activation-probe` started a second Store
+  process (`WindowsApps\...\DoubleSlash.exe`). The nightly's HKCU command was
+  not used. The second process logged the quiet exit and the running window
+  did not receive the URL: that build drops a link when the profile is already
+  open. The current tree hands an invite to the running window and keeps a
+  cold-start invite until unlock. On 2026-12-13 a debug build of that tree,
+  on a throwaway profile, opened with the invite on its command line, held it
+  through creating the identity, then accepted it: the handshake completed and
+  the direct connection came up. The installed Store app stayed on its own
+  profile. With that window still open, a second launch of the same invite
+  form exited in under a second and logged that it handed the invite to that
+  window. The open window started accepting it. The handshake did not finish:
+  the sender was already connected, and a new direct dial is skipped in that
+  case, so the handshake is never sent. Both cases on a Store package that
+  contains this build are still open. Launching that unpackaged build rewrote
+  the HKCU `doubleslash` and `d` commands to itself; they were put back to the
+  nightly exe. The same-profile lock, Store holding it and
+  the nightly refused with "DoubleSlash is already running for this identity.",
+  passed the same day.
 - **Profile across update and reinstall.** The profile, `settings.json` and
   keyring entries live outside the package's virtualised `AppData` and
   registry, so they should survive. Confirm that a Store update delivered while

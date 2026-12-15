@@ -4,6 +4,7 @@
 //! frontend and headless integration mode select different parts of this
 //! library through Cargo features.
 
+pub mod activation;
 pub mod aec;
 pub mod agent_voice;
 pub mod audio_devices;

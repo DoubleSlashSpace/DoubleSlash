@@ -130,24 +130,44 @@ pub fn claim_profile(profile_dir: &std::path::Path) -> Result<(), ProfileAlready
         Err(AcquireError::Busy) => return Err(ProfileAlreadyRunning),
         Err(AcquireError::Unavailable(message)) => {
             warn!("[single-instance] could not claim this profile, continuing: {message}");
+            drop(held);
+            crate::activation::listen(profile_dir);
             return Ok(());
         }
     };
     *held = Some(HeldProfile { key, _guard: guard });
+    drop(held);
+    crate::activation::listen(profile_dir);
     Ok(())
 }
 
 /// Return `true` when this process should exit because this profile is already
 /// open.
 ///
-/// A `d://` or `doubleslash://` launch stays quiet: the shell (and Chromium's
+/// An invite on the command line is handed to the running window, which
+/// accepts it once the profile is unlocked. Any other `d://` or
+/// `doubleslash://` launch stays quiet: the shell (and Chromium's
 /// external-protocol fallback inside the embedded portal) would otherwise open
 /// a second window at the unlock prompt. Any other second launch is told.
 pub fn should_exit_as_duplicate_instance() -> bool {
-    if claim_profile(&crate::identity::Identity::default_key_dir()).is_ok() {
+    let profile = crate::identity::Identity::default_key_dir();
+    if claim_profile(&profile).is_ok() {
+        crate::activation::note_launch_invite();
         return false;
     }
-    if argv_has_app_url() {
+    if let Some(url) = crate::activation::launch_invite_from_args() {
+        if crate::activation::deliver(&profile, &url) {
+            info!(
+                "[single-instance] this identity is already running; \
+                 handed the invite to that window"
+            );
+        } else {
+            info!(
+                "[single-instance] this identity is already running; \
+                 exiting quietly instead of opening another window for a link"
+            );
+        }
+    } else if argv_has_app_url() {
         info!(
             "[single-instance] this identity is already running; \
              exiting quietly instead of opening another window for a link"

@@ -5,7 +5,8 @@ x64 MSIX. It is a full-trust desktop app, not an AppContainer or a PWA. The
 manifest targets Windows Desktop, Windows 10 build 19041 or later. This target
 is not evidence of acceptance on every supported OS or processor.
 
-The Store listing, product `9N09Q23FW92M`, is the official Windows release.
+The [Store listing](https://apps.microsoft.com/detail/9N09Q23FW92M), product
+`9N09Q23FW92M`, is the official Windows release.
 Microsoft signs that package and delivers its updates. SignPath signing of the
 GitHub Windows artifacts waits until SignPath accepts the project. That program
 requires proof of an existing trusted distribution, and this Store release is
@@ -73,7 +74,11 @@ shortcuts. First-run setup omits those integration options in an MSIX process.
 MSIX requires protocol names of at least two characters, so it cannot register
 the one-letter `d://` scheme with Windows. The native parser and in-app portal
 retain that alias; external browser invite activation uses `doubleslash://`,
-as the existing HTTPS invite landing page already does.
+as the existing HTTPS invite landing page already does. Windows starts the
+package with that URL on the command line. When the profile is already
+running, the new process leaves the invite for the open window and exits.
+The window accepts it after the profile is unlocked. A cold start keeps the
+invite until unlock, then accepts it.
 
 The package does not redirect, migrate or bundle identity/profile files.
 `Identity::default_key_dir()` still resolves the selected desktop profile from
