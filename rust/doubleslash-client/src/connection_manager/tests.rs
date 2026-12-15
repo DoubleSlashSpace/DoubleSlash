@@ -2589,6 +2589,116 @@ async fn chat_without_any_route_fails_fast_with_event() {
 }
 
 #[tokio::test]
+async fn voice_hold_keeps_file_payloads_off_the_websocket() {
+    use crate::protocol::{MessageType, SignalingMessage};
+    use serde_json::Value;
+    use std::time::Duration;
+
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-AAAA");
+    t.cm.test_hold_voice(Duration::from_secs(30));
+
+    let mut chunk = SignalingMessage::new(MessageType::SfuFileChunk, t.identity.public_id());
+    chunk.target = Some("SN-AAAA".to_owned());
+    chunk.payload.insert(
+        "transfer_id".to_owned(),
+        Value::String("room-chunk".to_owned()),
+    );
+    assert!(
+        !t.cm.dispatch_outbound(chunk).await,
+        "a room file chunk must wait, not ride the WebSocket, while voice holds"
+    );
+    assert!(harness::drain_ws(&mut sn).is_empty());
+
+    let mut direct = SignalingMessage::new(MessageType::FileTransferChunk, t.identity.public_id());
+    direct.target = Some("some-peer".to_owned());
+    direct.payload.insert(
+        "transfer_id".to_owned(),
+        Value::String("direct-chunk".to_owned()),
+    );
+    assert!(!t.cm.dispatch_outbound(direct).await);
+    assert!(harness::drain_ws(&mut sn).is_empty());
+
+    let mut chat = SignalingMessage::new(MessageType::SfuChat, t.identity.public_id());
+    chat.target = Some("SN-AAAA".to_owned());
+    chat.payload
+        .insert("body".to_owned(), Value::String("hi".to_owned()));
+    assert!(t.cm.dispatch_outbound(chat).await);
+    let got = harness::drain_ws(&mut sn);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].msg_type, MessageType::SfuChat);
+
+    t.cm.test_release_voice_hold();
+    let mut again = SignalingMessage::new(MessageType::SfuFileChunk, t.identity.public_id());
+    again.target = Some("SN-AAAA".to_owned());
+    again.payload.insert(
+        "transfer_id".to_owned(),
+        Value::String("room-chunk".to_owned()),
+    );
+    assert!(t.cm.dispatch_outbound(again).await);
+    assert_eq!(
+        harness::drain_ws(&mut sn)[0].msg_type,
+        MessageType::SfuFileChunk
+    );
+
+    t.cm.test_set_voice_ws_cooldown(true);
+    t.cm.test_release_voice_wire();
+    let mut during_cooldown =
+        SignalingMessage::new(MessageType::SfuFileComplete, t.identity.public_id());
+    during_cooldown.target = Some("SN-AAAA".to_owned());
+    during_cooldown.payload.insert(
+        "transfer_id".to_owned(),
+        Value::String("room-chunk".to_owned()),
+    );
+    assert!(
+        !t.cm.dispatch_outbound(during_cooldown).await,
+        "file completion stays off the WebSocket while room voice is on it"
+    );
+    assert!(harness::drain_ws(&mut sn).is_empty());
+}
+
+#[tokio::test]
+async fn voice_hold_stops_the_file_pump() {
+    use std::time::Duration;
+
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-AAAA");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.bin");
+    std::fs::write(&path, vec![3u8; 70_000]).unwrap();
+    let offer = crate::file_transfer::prepare_path_offer(&path, "file", Some("hold-pump")).unwrap();
+    let (tid, _) =
+        t.cm.test_file_mgr()
+            .insert_prepared("peer-1", "a.bin", offer, false, 3600.0);
+    assert!(t
+        .cm
+        .test_file_mgr()
+        .start_stream_for(&tid, "peer-1", 0)
+        .is_empty());
+
+    t.cm.test_hold_voice(Duration::from_secs(30));
+    t.cm.test_pump_files().await;
+    let (cursor, stalls, retry_after) =
+        t.cm.test_file_mgr().test_outbound_send_state(&tid).unwrap();
+    assert_eq!(cursor, 0, "voice hold must not hand file bytes to the path");
+    assert_eq!(stalls, 0, "a paused pump must not count as a failed send");
+    assert_eq!(retry_after, 0.0);
+    assert!(harness::drain_ws(&mut sn).is_empty());
+
+    t.cm.test_release_voice_hold();
+    t.cm.test_pump_files().await;
+    let (cursor, stalls, _) = t.cm.test_file_mgr().test_outbound_send_state(&tid).unwrap();
+    assert!(
+        cursor > 0,
+        "the transfer resumes when voice releases the uplink"
+    );
+    assert_eq!(stalls, 0);
+    assert!(harness::drain_ws(&mut sn)
+        .iter()
+        .any(|msg| msg.msg_type == crate::protocol::MessageType::FileTransferChunk));
+}
+
+#[tokio::test]
 async fn direct_call_fallback_creates_private_room_then_invites_peer() {
     use super::events::ConnectionEvent;
     use crate::identity::Identity;
@@ -3554,16 +3664,26 @@ mod network_handover {
         let server = make_quic_endpoint(&SigningKey::from_bytes(&[71; 32]), 0).unwrap();
         let client = make_quic_endpoint(&SigningKey::from_bytes(&[72; 32]), 0).unwrap();
         let port = server.local_addr().unwrap().port();
-        let (signaling, _) = mpsc::unbounded_channel();
+        let (signaling, _) = mpsc::channel(1);
+        let (voice, _) = mpsc::channel(1);
         let sinks = RelayInboundSinks {
             signaling,
+            voice,
             game: None,
             video: None,
             content_audio: None,
         };
         let (relay, connection) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                QuicRelayClient::connect(&client, NODE, "127.0.0.1", port, sinks, false),
+                QuicRelayClient::connect(
+                    &client,
+                    NODE,
+                    "127.0.0.1",
+                    port,
+                    sinks,
+                    false,
+                    crate::quic_relay_client::VoiceUplinkHold::new(),
+                ),
                 async { server.accept().await.unwrap().await.unwrap() }
             )
         })

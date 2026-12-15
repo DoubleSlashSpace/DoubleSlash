@@ -1433,6 +1433,14 @@ impl FileTransferManager {
         }
     }
 
+    /// Cursor, stall count, and retry deadline for one outbound offer.
+    #[cfg(test)]
+    pub(crate) fn test_outbound_send_state(&self, transfer_id: &str) -> Option<(usize, u32, f64)> {
+        self.outbound
+            .get(transfer_id)
+            .map(|xfer| (xfer.chunks_sent, xfer.stall_count, xfer.retry_after))
+    }
+
     /// Transfer ids still streaming — including "all chunks counted locally
     /// but COMPLETE has not been handed to a transport yet", so a quota-blocked
     /// COMPLETE is retried instead of leaving the receiver hanging.

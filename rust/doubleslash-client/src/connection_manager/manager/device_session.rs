@@ -1201,7 +1201,7 @@ mod tests {
     #[tokio::test]
     async fn direct_device_reconnect_preserves_sibling_and_exact_targets() {
         use crate::connection_manager::internal::{
-            DirectEndpoint, InternalEvent, PeerConnection, PeerOutbound,
+            DirectEndpoint, InternalEvent, PeerConnection, PeerOutbound, PeerSender,
         };
         let identity = Arc::new(crate::identity::Identity::generate());
         let mut client = client(identity, 1);
@@ -1223,8 +1223,8 @@ mod tests {
         let (phone_tx, mut phone_rx) = mpsc::channel(32);
         let (replacement_tx, mut replacement_rx) = mpsc::channel(32);
         let mut peer = PeerConnection::new(&remote_id);
-        assert!(peer.register_endpoint(desktop, desktop_tx));
-        assert!(peer.register_endpoint(phone, phone_tx));
+        assert!(peer.register_endpoint(desktop, PeerSender::Capture(desktop_tx)));
+        assert!(peer.register_endpoint(phone, PeerSender::Capture(phone_tx)));
         client.manager.peers.insert(remote_id.clone(), peer);
         let mut message = SignalingMessage::new(
             MessageType::ChatMessage,
@@ -1243,7 +1243,7 @@ mod tests {
             .peers
             .get_mut(&remote_id)
             .unwrap()
-            .register_endpoint(replacement, replacement_tx));
+            .register_endpoint(replacement, PeerSender::Capture(replacement_tx)));
         client
             .manager
             .handle_internal_event(InternalEvent::QuicDisconnected {

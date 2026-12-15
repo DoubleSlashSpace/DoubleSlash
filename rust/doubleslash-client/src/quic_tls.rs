@@ -529,10 +529,41 @@ fn encode_asn1_length(len: usize, buf: &mut Vec<u8>) {
     }
 }
 
+/// A live connection can still be starved of stream or flow-control credit.
+/// Reset the deadline after every partial write, even for large file frames.
+pub(crate) const SIGNAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn write_signaling(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut data: &[u8],
+    limit: Duration,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    while !data.is_empty() {
+        let written = tokio::time::timeout(limit, stream.write(data)).await??;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        data = &data[written..];
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use doubleslash_features::DeviceId;
+
+    #[tokio::test]
+    async fn quic_signaling_stall_expires_after_partial_progress() {
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let error = write_signaling(&mut writer, b"ab", Duration::from_millis(20))
+            .await
+            .expect_err("no reader credit");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        use tokio::io::AsyncReadExt;
+        assert_eq!(reader.read_u8().await.unwrap(), b'a');
+    }
 
     #[test]
     fn endpoint_without_an_async_runtime_returns_an_error() {

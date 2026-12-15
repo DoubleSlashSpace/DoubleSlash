@@ -11,23 +11,57 @@
 //! Inbound still accepts additional uni/bi streams (interop / older peers that
 //! open one stream per message) and datagrams.
 
+use crate::quic_relay_client::{next_uplink_frame, VoiceUplinkHold};
+use crate::quic_tls::{write_signaling, SIGNAL_PROGRESS_TIMEOUT};
+use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use super::internal::{DirectEndpoint, InternalEvent, PeerOutbound};
+use super::internal::{DirectEndpoint, InternalEvent, PeerSender};
 
 // ---------------------------------------------------------------------------
 // QUIC peer session task
 // ---------------------------------------------------------------------------
 
+type Packet = crate::quic_relay_client::TimedDatagram<InternalEvent>;
+
+#[derive(Clone)]
+pub(super) struct MediaSenders {
+    pub voice: mpsc::Sender<Packet>,
+    pub video: mpsc::Sender<Packet>,
+    pub content_audio: mpsc::Sender<Packet>,
+}
+
+impl MediaSenders {
+    fn enqueue(&self, bytes: &[u8], peer_id: &str, endpoint: DirectEndpoint) {
+        use doubleslash_features::channel_frame::{AUDIO_TAG, CONTENT_AUDIO_TAG, VIDEO_TAG};
+        let lane = match bytes.first().copied() {
+            Some(AUDIO_TAG) => &self.voice,
+            Some(VIDEO_TAG) => &self.video,
+            Some(CONTENT_AUDIO_TAG) => &self.content_audio,
+            _ => return,
+        };
+        // Never wait behind video or occupy a reliable signaling slot.
+        if let Ok(slot) = lane.try_reserve() {
+            slot.send((
+                std::time::Instant::now(),
+                InternalEvent::QuicSignalingData {
+                    peer_id: peer_id.to_owned(),
+                    endpoint,
+                    data: bytes.to_vec(),
+                },
+            ));
+        }
+    }
+}
+
 /// Manages a single QUIC peer connection.
 ///
 /// - Opens a long-lived outbound uni stream for reliable signaling.
-/// - Forwards [`PeerOutbound::Reliable`] frames with length-prefix framing.
-/// - Sends [`PeerOutbound::Datagram`] via `Connection::send_datagram`.
+/// - Forwards reliable frames with length-prefix framing.
+/// - Routes media directly via `Connection::send_datagram`.
 /// - Reads inbound streams + datagrams into `InternalEvent::QuicSignalingData`.
 /// - Emits `QuicConnected` once outbound channels are ready; `QuicDisconnected`
 ///   when the session ends.
@@ -35,6 +69,8 @@ pub(super) async fn run_quic_peer_session(
     connection: quinn::Connection,
     peer_id: String,
     internal_tx: mpsc::Sender<InternalEvent>,
+    media: MediaSenders,
+    voice_hold: Arc<VoiceUplinkHold>,
 ) {
     let device = connection
         .peer_identity()
@@ -52,7 +88,11 @@ pub(super) async fn run_quic_peer_session(
         device,
         connection_id: connection.stable_id(),
     };
-    let (out_tx, mut out_rx) = mpsc::channel::<PeerOutbound>(128);
+    let (reliable, mut out_rx) = mpsc::channel(128);
+    let out_tx = PeerSender::Live {
+        reliable,
+        connection: connection.clone(),
+    };
 
     let _ = internal_tx
         .send(InternalEvent::QuicConnected {
@@ -106,67 +146,52 @@ pub(super) async fn run_quic_peer_session(
     let peer_id_w = peer_id.clone();
     let peer_id_r = peer_id.clone();
 
-    // Outbound: one long-lived uni for reliable frames; datagrams for audio.
+    // Outbound: one long-lived uni for reliable frames only.
     let write_conn = connection.clone();
     let mut write_task = tokio::spawn(async move {
         let mut send_stream: Option<quinn::SendStream> = None;
-        while let Some(msg) = out_rx.recv().await {
-            match msg {
-                PeerOutbound::Datagram(bytes) => {
-                    if let Err(e) = write_conn.send_datagram(Bytes::from(bytes)) {
-                        debug!(
-                            "QUIC datagram send failed for {}: {e}",
-                            &peer_id_w[..8.min(peer_id_w.len())]
-                        );
-                        // Datagram failure is best-effort; keep the session.
-                    }
-                }
-                PeerOutbound::Reliable(bytes) => {
-                    if send_stream.is_none() {
-                        match write_conn.open_uni().await {
-                            Ok(stream) => send_stream = Some(stream),
-                            Err(e) => {
-                                warn!(
-                                    "Failed to open QUIC signaling stream to {}: {e}",
-                                    &peer_id_w[..8.min(peer_id_w.len())]
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    let Some(stream) = send_stream.as_mut() else {
-                        break;
+        // File chunks stay in `out_rx` while voice datagrams are using this
+        // connection. Dropping the task (session end) cancels the park.
+        let mut deferred = None;
+        loop {
+            let Some(bytes) = next_uplink_frame(&mut out_rx, &mut deferred, &voice_hold).await
+            else {
+                break;
+            };
+            for attempt in 0..2 {
+                if send_stream.is_none() {
+                    let Ok(Ok(stream)) =
+                        tokio::time::timeout(SIGNAL_PROGRESS_TIMEOUT, write_conn.open_uni()).await
+                    else {
+                        warn!("QUIC signaling stream unavailable");
+                        return;
                     };
-                    let len = (bytes.len() as u32).to_be_bytes();
-                    if stream.write_all(&len).await.is_err()
-                        || stream.write_all(&bytes).await.is_err()
-                    {
-                        // Stream died — try to reopen on the next reliable frame.
-                        let _ = stream.finish();
-                        send_stream = None;
-                        // Retry once immediately on a fresh stream.
-                        match write_conn.open_uni().await {
-                            Ok(mut new_stream) => {
-                                if new_stream.write_all(&len).await.is_ok()
-                                    && new_stream.write_all(&bytes).await.is_ok()
-                                {
-                                    send_stream = Some(new_stream);
-                                } else {
-                                    warn!(
-                                        "QUIC signaling stream write failed for {}",
-                                        &peer_id_w[..8.min(peer_id_w.len())]
-                                    );
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Failed to reopen QUIC signaling stream to {}: {e}",
-                                    &peer_id_w[..8.min(peer_id_w.len())]
-                                );
-                                break;
-                            }
+                    send_stream = Some(stream);
+                }
+                let Some(stream) = send_stream.as_mut() else {
+                    return;
+                };
+                let result = async {
+                    write_signaling(
+                        stream,
+                        &(bytes.len() as u32).to_be_bytes(),
+                        SIGNAL_PROGRESS_TIMEOUT,
+                    )
+                    .await?;
+                    write_signaling(stream, &bytes, SIGNAL_PROGRESS_TIMEOUT).await
+                }
+                .await;
+                match result {
+                    Ok(()) => break,
+                    Err(e) => {
+                        // Never append another frame to a partial one. A credit
+                        // timeout retires this route via the session select.
+                        let _ = stream.reset(0u32.into());
+                        if attempt == 1 || e.kind() == std::io::ErrorKind::TimedOut {
+                            warn!("QUIC signaling write failed: {e}");
+                            return;
                         }
+                        send_stream = None;
                     }
                 }
             }
@@ -182,16 +207,20 @@ pub(super) async fn run_quic_peer_session(
 
     // Accept loop: spawn a reader per inbound stream so long-lived signaling
     // streams do not head-of-line-block datagram reception (direct audio).
+    let mut readers = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            result = readers.join_next(), if !readers.is_empty() => {
+                if !matches!(result, Some(Ok(true))) { break; }
+            }
             _ = &mut write_task => break,
             stream = connection.accept_uni() => {
                 match stream {
                     Ok(recv_stream) => {
                         let peer = peer_id_r.clone();
                         let tx = internal_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = read_quic_signaling_stream(recv_stream, &peer, endpoint, &tx).await;
+                        readers.spawn(async move {
+                            read_quic_signaling_stream(recv_stream, &peer, endpoint, &tx).await
                         });
                     }
                     Err(_) => break,
@@ -202,8 +231,8 @@ pub(super) async fn run_quic_peer_session(
                     Ok((_send_stream, recv_stream)) => {
                         let peer = peer_id_r.clone();
                         let tx = internal_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = read_quic_signaling_stream(recv_stream, &peer, endpoint, &tx).await;
+                        readers.spawn(async move {
+                            read_quic_signaling_stream(recv_stream, &peer, endpoint, &tx).await
                         });
                     }
                     Err(_) => break,
@@ -211,21 +240,14 @@ pub(super) async fn run_quic_peer_session(
             }
             dgram = connection.read_datagram() => {
                 match dgram {
-                    Ok(bytes) => {
-                        let _ = internal_tx
-                            .send(InternalEvent::QuicSignalingData {
-                                peer_id: peer_id_r.clone(),
-                                endpoint,
-                                data: bytes.to_vec(),
-                            })
-                            .await;
-                    }
+                    Ok(bytes) => media.enqueue(&bytes, &peer_id_r, endpoint),
                     Err(_) => break,
                 }
             }
         }
     }
 
+    readers.abort_all();
     write_task.abort();
     connection.close(0u32.into(), b"bye");
     let _ = internal_tx

@@ -39,7 +39,7 @@ use doubleslash_features::channel_frame::{
     GAME_RELAY_TAG, RELAY_SIGNAL_STREAM_MAGIC, ROOM_AUDIO_TAG, ROOM_VIDEO_TAG,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
@@ -55,6 +55,149 @@ const SIGNAL_MAX_FRAME: usize = 262_144;
 /// Bound on queued outbound signaling frames before `send_signaling` reports
 /// back-pressure (and the caller falls back to WebSocket).
 const SIGNAL_OUT_CAPACITY: usize = 512;
+
+/// How long file bytes stay off the shared uplink after a voice frame is sent.
+///
+/// Opus DTX sends nothing in a quiet stretch, so this is the whole tail. It
+/// matches the voice-activity release (300 ms): a breath between words does
+/// not refill the socket before the next word, and a real pause lets the
+/// transfer continue.
+pub const VOICE_FILE_HOLD: Duration = Duration::from_millis(300);
+
+/// Wall-clock length of the room-voice WebSocket cooldown (150 frames × 20 ms).
+pub const VOICE_WS_COOLDOWN: Duration = Duration::from_millis(3_000);
+
+/// How often a parked file writer rechecks [`VoiceUplinkHold`].
+const VOICE_HOLD_POLL: Duration = Duration::from_millis(20);
+
+/// Shared "voice is using this uplink" flag for every QUIC writer this process owns.
+///
+/// File chunks are reliable stream bytes on the same congestion window and UDP
+/// socket as voice datagrams. Quinn will not recall bytes it has already
+/// handed to the kernel, and `send_datagram` does not fail when that window
+/// is full. The writers stop pulling file frames while this is held, so those
+/// frames stay in their channels instead of joining the socket.
+pub struct VoiceUplinkHold {
+    /// Monotonic millis until which file bytes stay off the wire. 0 is clear.
+    until_ms: std::sync::atomic::AtomicU64,
+    /// Room voice is on the WebSocket because relay datagrams failed.
+    /// Ordered file payloads must not join that socket.
+    ws_cooldown: AtomicBool,
+}
+
+impl VoiceUplinkHold {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            until_ms: std::sync::atomic::AtomicU64::new(0),
+            ws_cooldown: AtomicBool::new(false),
+        })
+    }
+
+    /// A voice frame is going out. Keep file bytes off the wire through the tail.
+    pub fn note_voice(&self) {
+        self.extend(VOICE_FILE_HOLD);
+    }
+
+    /// Room voice moved onto the WebSocket. Cover that window, and keep file
+    /// payloads off the socket until [`Self::set_ws_cooldown`]`(false)`.
+    pub fn set_ws_cooldown(&self, active: bool) {
+        self.ws_cooldown.store(active, Ordering::Release);
+        if active {
+            self.extend(VOICE_WS_COOLDOWN);
+        }
+    }
+
+    pub fn extend(&self, hold: Duration) {
+        let until = mono_ms().saturating_add(u64::try_from(hold.as_millis()).unwrap_or(u64::MAX));
+        self.until_ms.fetch_max(until, Ordering::Release);
+    }
+
+    /// Reliable writers and the file pump: do not put another file byte on the path.
+    pub fn blocks_file_wire(&self) -> bool {
+        let until = self.until_ms.load(Ordering::Acquire);
+        until > mono_ms()
+    }
+
+    /// Ordered file payloads stay off the WebSocket while voice owns the
+    /// uplink or while room voice is still on that socket.
+    pub fn blocks_file_on_websocket(&self) -> bool {
+        self.ws_cooldown.load(Ordering::Acquire) || self.blocks_file_wire()
+    }
+
+    /// Drop the wire deadline. The WebSocket cooldown flag is left as it is.
+    #[cfg(test)]
+    pub fn release_wire(&self) {
+        self.until_ms.store(0, Ordering::Release);
+    }
+
+    /// Drop the wire deadline and the WebSocket cooldown flag.
+    #[cfg(test)]
+    pub fn release(&self) {
+        self.release_wire();
+        self.ws_cooldown.store(false, Ordering::Release);
+    }
+}
+
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Chunk and COMPLETE frames. Offers and chat are small and stay writable.
+///
+/// The match is the JSON `"type"` token. A quote cannot appear inside the
+/// base64 chunk body, so the token is the real type field.
+pub(crate) fn is_bulk_file_frame(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"type\":\"";
+    let mut rest = bytes;
+    while let Some(pos) = find_bytes(rest, KEY) {
+        let after = &rest[pos + KEY.len()..];
+        if after.starts_with(b"file_transfer_chunk\"")
+            || after.starts_with(b"file_transfer_complete\"")
+            || after.starts_with(b"sfu_file_chunk\"")
+            || after.starts_with(b"sfu_file_complete\"")
+        {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    false
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Next frame the reliable writer may put on the wire.
+///
+/// A bulk file frame is held back, and left as the only pulled frame, while
+/// [`VoiceUplinkHold::blocks_file_wire`] is set. Everything still queued stays
+/// in `rx`. Chat and control already at the head are returned so they are not
+/// stuck behind a file frame that is waiting.
+pub(crate) async fn next_uplink_frame(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    deferred: &mut Option<Vec<u8>>,
+    hold: &VoiceUplinkHold,
+) -> Option<Vec<u8>> {
+    loop {
+        let frame = if let Some(frame) = deferred.take() {
+            frame
+        } else {
+            rx.recv().await?
+        };
+        if hold.blocks_file_wire() && is_bulk_file_frame(&frame) {
+            *deferred = Some(frame);
+            tokio::time::sleep(VOICE_HOLD_POLL).await;
+            continue;
+        }
+        return Some(frame);
+    }
+}
 
 /// Signed signaling JSON received over a QUIC relay, tagged with the hosting
 /// supernode's identity pubkey so the connection manager can attribute room
@@ -72,6 +215,9 @@ pub struct RelayGameInbound {
     pub payload: Vec<u8>,
 }
 
+/// Arrival time stays local. The manager sheds stale datagrams after stalls.
+pub type TimedDatagram<T> = (std::time::Instant, T);
+
 /// Where a relay connection delivers each kind of inbound traffic.
 ///
 /// Grouped rather than passed as loose parameters because they are one
@@ -79,15 +225,17 @@ pub struct RelayGameInbound {
 /// optional channel independently enables a feature: leaving `video` as `None`
 /// disables inbound room video without touching audio or chat.
 pub struct RelayInboundSinks {
-    /// Signed signaling frames (room chat/file broadcasts, room audio).
-    pub signaling: UnboundedSender<RelaySignalingInbound>,
+    /// Signed signaling frames (room chat/file broadcasts).
+    pub signaling: mpsc::Sender<RelaySignalingInbound>,
+    /// Voice must not consume reliable queue slots or wait for file frames.
+    pub voice: mpsc::Sender<TimedDatagram<RelaySignalingInbound>>,
     /// Opaque `game.relay.v1` payloads for in-app portal games.
-    pub game: Option<UnboundedSender<RelayGameInbound>>,
+    pub game: Option<mpsc::Sender<TimedDatagram<RelayGameInbound>>>,
     /// `room.video.sfu` fragments, pre-reassembly.
-    pub video: Option<UnboundedSender<RelayVideoInbound>>,
+    pub video: Option<mpsc::Sender<TimedDatagram<RelayVideoInbound>>>,
     /// `room.audio.content.sfu` frames — system/application audio that
     /// accompanies video, kept separate from the voice lane.
-    pub content_audio: Option<UnboundedSender<RelayContentAudioInbound>>,
+    pub content_audio: Option<mpsc::Sender<TimedDatagram<RelayContentAudioInbound>>>,
 }
 
 /// One `room.audio.content.sfu` frame received over a QUIC relay.
@@ -172,6 +320,9 @@ impl QuicRelayClient {
     /// `portal_only`: guest grant — portal streams only. Do **not** open the
     /// reliable signaling stream (the supernode drops it server-side); room
     /// chat/file must use WebSocket until a full-access ticket arrives.
+    ///
+    /// `voice_hold` is the process-wide uplink yield. The signaling writer
+    /// leaves file chunks in the queue while voice frames are going out.
     pub async fn connect(
         endpoint: &Endpoint,
         supernode_id: impl Into<String>,
@@ -179,13 +330,9 @@ impl QuicRelayClient {
         port: u16,
         sinks: RelayInboundSinks,
         portal_only: bool,
+        voice_hold: Arc<VoiceUplinkHold>,
     ) -> anyhow::Result<Self> {
-        let RelayInboundSinks {
-            signaling: reinject_tx,
-            game: game_tx,
-            video: video_tx,
-            content_audio: content_audio_tx,
-        } = sinks;
+        let reinject_tx = sinks.signaling.clone();
         let supernode_id = supernode_id.into();
         let addr = crate::quic_tls::quic_socket_addr(host, port)
             .with_context(|| format!("invalid relay address {host}:{port}"))?;
@@ -211,6 +358,57 @@ impl QuicRelayClient {
 
         let shutdown = Arc::new(Notify::new());
 
+        // Reliable signaling stream — carries `room.chat.v1` / `room.file.v1`
+        // broadcasts both directions. Portal-only guests must not open it:
+        // the supernode drops the stream without hooking it, while a live
+        // `signal_tx` would make `send_signaling` report success and skip
+        // WebSocket fallback — silent room-chat loss.
+        let signal_live = Arc::new(AtomicBool::new(false));
+        let signal_tx = if portal_only {
+            drop(voice_hold);
+            debug!(
+                "[relay {}] portal-only — room chat/file via WS until full access",
+                &supernode_id[..12.min(supernode_id.len())]
+            );
+            None
+        } else {
+            match tokio::time::timeout(
+                crate::quic_tls::SIGNAL_PROGRESS_TIMEOUT,
+                connection.open_bi(),
+            )
+            .await
+            {
+                Ok(Ok((send, recv))) => {
+                    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(SIGNAL_OUT_CAPACITY);
+                    let shutdown_sig = shutdown.clone();
+                    let sn_id_sig = supernode_id.clone();
+                    let live = signal_live.clone();
+                    let hold = voice_hold.clone();
+                    live.store(true, Ordering::Release);
+                    tokio::spawn(async move {
+                        run_signaling_stream(
+                            send,
+                            recv,
+                            out_rx,
+                            reinject_tx,
+                            shutdown_sig,
+                            sn_id_sig,
+                            hold,
+                        )
+                        .await;
+                        live.store(false, Ordering::Release);
+                    });
+                    Some(out_tx)
+                }
+                Ok(Err(_)) | Err(_) => {
+                    warn!("[relay] could not open signaling stream; using WS for room chat/file");
+                    None
+                }
+            }
+        };
+
+        // Spawn readers only after the final await so cancelling a dial
+        // cannot leave detached tasks holding a live connection.
         // Background drain — keeps the recv side moving so quinn doesn't
         // stall and the supernode's bookkeeping (welcome, peer_joined,
         // ...) doesn't pile up. We don't act on the messages here; the
@@ -230,71 +428,16 @@ impl QuicRelayClient {
         let shutdown_dgram = shutdown.clone();
         let sn_id_dgram = supernode_id.clone();
         let sn_short_dgram = supernode_id[..12.min(supernode_id.len())].to_owned();
-        // Reassembled rather than passed field-by-field: these four channels
-        // are exactly what the datagram loop fans to, and naming them once
-        // keeps that list from growing into a positional argument soup as
-        // media types are added.
-        let dgram_sinks = RelayInboundSinks {
-            signaling: reinject_tx.clone(),
-            game: game_tx,
-            video: video_tx,
-            content_audio: content_audio_tx,
-        };
         tokio::spawn(async move {
             recv_room_datagrams(
                 conn_dgram,
                 shutdown_dgram,
-                dgram_sinks,
+                sinks,
                 sn_id_dgram,
                 sn_short_dgram,
             )
             .await;
         });
-
-        // Reliable signaling stream — carries `room.chat.v1` / `room.file.v1`
-        // broadcasts both directions. Portal-only guests must not open it:
-        // the supernode drops the stream without hooking it, while a live
-        // `signal_tx` would make `send_signaling` report success and skip
-        // WebSocket fallback — silent room-chat loss.
-        let signal_live = Arc::new(AtomicBool::new(false));
-        let signal_tx = if portal_only {
-            debug!(
-                "[relay {}] portal-only — room chat/file via WS until full access",
-                &supernode_id[..12.min(supernode_id.len())]
-            );
-            None
-        } else {
-            match connection.open_bi().await {
-                Ok((send, recv)) => {
-                    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(SIGNAL_OUT_CAPACITY);
-                    let shutdown_sig = shutdown.clone();
-                    let sn_id_sig = supernode_id.clone();
-                    let sn_short_sig = supernode_id[..12.min(supernode_id.len())].to_owned();
-                    let live = signal_live.clone();
-                    live.store(true, Ordering::Release);
-                    tokio::spawn(async move {
-                        run_signaling_stream(
-                            send,
-                            recv,
-                            out_rx,
-                            reinject_tx,
-                            shutdown_sig,
-                            sn_id_sig,
-                            sn_short_sig,
-                        )
-                        .await;
-                        live.store(false, Ordering::Release);
-                    });
-                    Some(out_tx)
-                }
-                Err(e) => {
-                    warn!(
-                        "[relay] could not open signaling stream: {e}; using WS for room chat/file"
-                    );
-                    None
-                }
-            }
-        };
 
         Ok(Self {
             supernode_id,
@@ -546,10 +689,11 @@ async fn recv_room_datagrams(
     sn_short: String,
 ) {
     let RelayInboundSinks {
-        signaling: reinject_tx,
-        game: game_tx,
-        video: video_tx,
-        content_audio: content_audio_tx,
+        voice,
+        game,
+        video,
+        content_audio,
+        ..
     } = sinks;
     loop {
         tokio::select! {
@@ -566,56 +710,37 @@ async fn recv_room_datagrams(
                         if body.is_empty() {
                             continue;
                         }
-                        if tag == ROOM_AUDIO_TAG {
-                            if reinject_tx
-                                .send(RelaySignalingInbound {
-                                    supernode_id: supernode_id.clone(),
-                                    json: body.to_vec(),
-                                })
-                                .is_err()
-                            {
-                                break;
+                        let now = std::time::Instant::now();
+                        // A full datagram queue drops this packet only. Never stall
+                        // the shared receive loop or tear down another media lane.
+                        match tag {
+                            ROOM_AUDIO_TAG => {
+                                let _ = voice.try_send((now, RelaySignalingInbound {
+                                    supernode_id: supernode_id.clone(), json: body.to_vec(),
+                                }));
                             }
-                        } else if tag == GAME_RELAY_TAG {
-                            if let Some(ref gtx) = game_tx {
-                                if gtx
-                                    .send(RelayGameInbound {
-                                        supernode_id: supernode_id.clone(),
-                                        payload: body.to_vec(),
-                                    })
-                                    .is_err()
-                                {
-                                    // Portal queue dropped — keep reading for audio.
+                            GAME_RELAY_TAG => {
+                                if let Some(tx) = &game {
+                                    let _ = tx.try_send((now, RelayGameInbound {
+                                        supernode_id: supernode_id.clone(), payload: body.to_vec(),
+                                    }));
                                 }
                             }
-                        } else if tag == ROOM_VIDEO_TAG {
-                            if let Some(ref vtx) = video_tx {
-                                if vtx
-                                    .send(RelayVideoInbound {
-                                        supernode_id: supernode_id.clone(),
-                                        fragment: body.to_vec(),
-                                    })
-                                    .is_err()
-                                {
-                                    // Video queue dropped — keep reading for audio.
-                                    // Losing video must never cost the call.
+                            ROOM_VIDEO_TAG => {
+                                if let Some(tx) = &video {
+                                    let _ = tx.try_send((now, RelayVideoInbound {
+                                        supernode_id: supernode_id.clone(), fragment: body.to_vec(),
+                                    }));
                                 }
                             }
-                        } else if tag
-                            == doubleslash_features::channel_frame::ROOM_CONTENT_AUDIO_TAG
-                        {
-                            if let Some(ref ctx) = content_audio_tx {
-                                if ctx
-                                    .send(RelayContentAudioInbound {
-                                        supernode_id: supernode_id.clone(),
-                                        frame: body.to_vec(),
-                                    })
-                                    .is_err()
-                                {
-                                    // Same rule as video: losing the content
-                                    // stream must never cost the voice call.
+                            doubleslash_features::channel_frame::ROOM_CONTENT_AUDIO_TAG => {
+                                if let Some(tx) = &content_audio {
+                                    let _ = tx.try_send((now, RelayContentAudioInbound {
+                                        supernode_id: supernode_id.clone(), frame: body.to_vec(),
+                                    }));
                                 }
                             }
+                            _ => {}
                         }
                     }
                     Err(quinn::ConnectionError::ApplicationClosed(_))
@@ -638,56 +763,68 @@ async fn run_signaling_stream(
     mut send: SendStream,
     recv: RecvStream,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
-    reinject_tx: UnboundedSender<RelaySignalingInbound>,
+    reinject_tx: mpsc::Sender<RelaySignalingInbound>,
     shutdown: Arc<Notify>,
     supernode_id: String,
-    sn_short: String,
+    voice_hold: Arc<VoiceUplinkHold>,
 ) {
+    let sn_short = supernode_id[..12.min(supernode_id.len())].to_owned();
     // Mark this bidi stream as the signaling channel so the supernode routes
     // it to the signaling hook instead of the `web.host.app.v1` handler.
-    if let Err(e) = send
-        .write_all(&RELAY_SIGNAL_STREAM_MAGIC.to_be_bytes())
-        .await
+    use crate::quic_tls::{write_signaling, SIGNAL_PROGRESS_TIMEOUT};
+    if let Err(e) = write_signaling(
+        &mut send,
+        &RELAY_SIGNAL_STREAM_MAGIC.to_be_bytes(),
+        SIGNAL_PROGRESS_TIMEOUT,
+    )
+    .await
     {
-        debug!(
-            "[relay {}] signaling stream open write failed: {}",
-            sn_short, e
-        );
+        let _ = send.reset(0u32.into());
+        warn!("[relay {sn_short}] signaling header failed: {e}");
         return;
     }
 
-    let reader = {
-        let shutdown = shutdown.clone();
-        let sn_id = supernode_id.clone();
-        let sn_short = sn_short.clone();
-        tokio::spawn(async move {
-            read_signaling_frames(recv, reinject_tx, shutdown, sn_id, sn_short).await
-        })
+    // One lifetime for both directions. EOF must revoke this route even
+    // while a write is waiting for credit. Dropping either future cancels it.
+    let reader = read_signaling_frames(recv, reinject_tx, supernode_id, sn_short.clone());
+    let stopped = send.stopped();
+    let writer = async {
+        // One deferred file frame, so a held write does not pull the rest of
+        // the queue into this task. Shutdown of the outer select drops this
+        // future, which cancels the park.
+        let mut deferred = None;
+        loop {
+            let Some(frame) = next_uplink_frame(&mut out_rx, &mut deferred, &voice_hold).await
+            else {
+                break;
+            };
+            write_signaling(
+                &mut send,
+                &(frame.len() as u32).to_be_bytes(),
+                SIGNAL_PROGRESS_TIMEOUT,
+            )
+            .await?;
+            write_signaling(&mut send, &frame, SIGNAL_PROGRESS_TIMEOUT).await?;
+        }
+        Ok::<(), std::io::Error>(())
     };
-
-    loop {
-        tokio::select! {
-            _ = shutdown.notified() => break,
-            frame = out_rx.recv() => {
-                let Some(frame) = frame else { break };
-                if frame.len() > SIGNAL_MAX_FRAME {
-                    continue;
-                }
-                if send
-                    .write_all(&(frame.len() as u32).to_be_bytes())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if send.write_all(&frame).await.is_err() {
-                    break;
-                }
+    let result = tokio::select! {
+        _ = shutdown.notified() => None,
+        _ = stopped => None,
+        _ = reader => None,
+        result = writer => Some(result),
+    };
+    match result {
+        Some(Ok(())) => {
+            let _ = send.finish();
+        }
+        other => {
+            if let Some(Err(error)) = other {
+                warn!("[relay {sn_short}] signaling write failed: {error}");
             }
+            let _ = send.reset(0u32.into());
         }
     }
-    let _ = send.finish();
-    reader.abort();
     debug!("[relay {}] signaling stream task exiting", sn_short);
 }
 
@@ -695,18 +832,13 @@ async fn run_signaling_stream(
 /// each to the connection manager for re-injection on the normal inbound path.
 async fn read_signaling_frames(
     mut recv: RecvStream,
-    reinject_tx: UnboundedSender<RelaySignalingInbound>,
-    shutdown: Arc<Notify>,
+    reinject_tx: mpsc::Sender<RelaySignalingInbound>,
     supernode_id: String,
     sn_short: String,
 ) {
     loop {
         let mut len_buf = [0u8; 4];
-        let read = tokio::select! {
-            _ = shutdown.notified() => break,
-            r = recv.read_exact(&mut len_buf) => r,
-        };
-        if read.is_err() {
+        if recv.read_exact(&mut len_buf).await.is_err() {
             break;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
@@ -722,6 +854,7 @@ async fn read_signaling_frames(
                 supernode_id: supernode_id.clone(),
                 json: buf,
             })
+            .await
             .is_err()
         {
             break; // manager dropped the receiver
@@ -746,15 +879,25 @@ mod tests {
 
         for host in ["127.0.0.1", "::1", "[::1]"] {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let (signaling, mut received) = mpsc::unbounded_channel();
+                let (signaling, mut received) = mpsc::channel(1);
+                let (voice, mut audio) = mpsc::channel(1);
+                let (game, mut games) = mpsc::channel(1);
                 let sinks = RelayInboundSinks {
                     signaling,
-                    game: None,
+                    voice,
+                    game: Some(game),
                     video: None,
                     content_audio: None,
                 };
-                let connecting =
-                    QuicRelayClient::connect(&client, "test-node", host, port, sinks, false);
+                let connecting = QuicRelayClient::connect(
+                    &client,
+                    "test-node",
+                    host,
+                    port,
+                    sinks,
+                    false,
+                    VoiceUplinkHold::new(),
+                );
                 let accepting = async { server.accept().await.unwrap().await.unwrap() };
                 let (relay, connection) = tokio::join!(connecting, accepting);
                 let relay = relay.unwrap();
@@ -779,12 +922,193 @@ mod tests {
                 let inbound = received.recv().await.unwrap();
                 assert_eq!(inbound.supernode_id, "test-node");
                 assert_eq!(inbound.json, frame);
+                // Overload voice, then verify a different lane still makes progress.
+                for seq in 0..3 {
+                    connection
+                        .send_datagram(vec![0, ROOM_AUDIO_TAG, seq].into())
+                        .unwrap();
+                }
+                connection
+                    .send_datagram(vec![0, GAME_RELAY_TAG, 42].into())
+                    .unwrap();
+                assert_eq!(games.recv().await.unwrap().1.payload, [42]);
+                assert_eq!(audio.recv().await.unwrap().1.json, [0]);
+                send.write_all(&header).await.unwrap();
+                send.write_all(&frame).await.unwrap();
+                assert_eq!(received.recv().await.unwrap().json, frame);
+                // Exercise both half-close directions while QUIC stays up.
+                if host == "::1" {
+                    recv.stop(0u32.into()).unwrap();
+                } else {
+                    send.finish().unwrap();
+                }
+                while relay.signaling_usable() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(relay.is_alive());
+                assert!(!relay.send_signaling(b"fallback"));
                 relay.close();
                 connection.closed().await;
             })
             .await
             .unwrap();
         }
+        server.close(0u32.into(), b"test complete");
+        client.close(0u32.into(), b"test complete");
+    }
+
+    #[test]
+    fn bulk_file_frames_are_chunks_and_completes() {
+        assert!(is_bulk_file_frame(
+            br#"{"type":"sfu_file_chunk","data":"qq"}"#
+        ));
+        assert!(is_bulk_file_frame(
+            br#"{"type":"sfu_file_complete","transfer_id":"t"}"#
+        ));
+        assert!(is_bulk_file_frame(
+            br#"{"type":"file_transfer_chunk","data":"qq"}"#
+        ));
+        assert!(is_bulk_file_frame(br#"{"type":"file_transfer_complete"}"#));
+        // Direct sessions prefix the channel tag. The type token is still the marker.
+        let mut tagged = vec![0x03];
+        tagged.extend_from_slice(br#"{"type":"file_transfer_chunk"}"#);
+        assert!(is_bulk_file_frame(&tagged));
+        assert!(!is_bulk_file_frame(br#"{"type":"sfu_chat","body":"hi"}"#));
+        assert!(!is_bulk_file_frame(br#"{"type":"sfu_file_offer"}"#));
+        assert!(!is_bulk_file_frame(br#"{"type":"file_transfer_offer"}"#));
+        // A quote is not in the base64 alphabet, so a chunk body cannot carry the token.
+        assert!(!is_bulk_file_frame(
+            br#"{"type":"sfu_chat","body":"type:sfu_file_chunk"}"#
+        ));
+    }
+
+    #[test]
+    fn voice_hold_expires_and_websocket_cooldown_outlasts_the_wire() {
+        let hold = VoiceUplinkHold::new();
+        assert!(!hold.blocks_file_wire());
+        assert!(!hold.blocks_file_on_websocket());
+        hold.note_voice();
+        assert!(hold.blocks_file_wire());
+        assert!(hold.blocks_file_on_websocket());
+        hold.release_wire();
+        assert!(!hold.blocks_file_wire());
+        hold.set_ws_cooldown(true);
+        assert!(hold.blocks_file_wire());
+        assert!(hold.blocks_file_on_websocket());
+        hold.release_wire();
+        assert!(!hold.blocks_file_wire());
+        assert!(hold.blocks_file_on_websocket());
+        hold.set_ws_cooldown(false);
+        assert!(!hold.blocks_file_on_websocket());
+    }
+
+    #[tokio::test]
+    async fn voice_hold_keeps_a_queued_file_frame_and_still_writes_chat() {
+        let hold = VoiceUplinkHold::new();
+        hold.extend(Duration::from_secs(30));
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(br#"{"type":"sfu_chat","body":"hi"}"#.to_vec())
+            .await
+            .unwrap();
+        let mut deferred = None;
+        let chat = tokio::time::timeout(
+            Duration::from_secs(1),
+            next_uplink_frame(&mut rx, &mut deferred, &hold),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!is_bulk_file_frame(&chat));
+        assert!(hold.blocks_file_wire());
+
+        tx.send(br#"{"type":"sfu_file_chunk","n":1}"#.to_vec())
+            .await
+            .unwrap();
+        tx.send(br#"{"type":"sfu_chat","body":"behind"}"#.to_vec())
+            .await
+            .unwrap();
+        let parked = tokio::spawn({
+            let hold = Arc::clone(&hold);
+            async move { next_uplink_frame(&mut rx, &mut deferred, &hold).await }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !parked.is_finished(),
+            "a file frame must stay in the queue while voice holds the uplink"
+        );
+        hold.release();
+        let frame = tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(is_bulk_file_frame(&frame));
+    }
+
+    #[tokio::test]
+    async fn voice_hold_relay_writer_keeps_file_bytes_off_the_stream() {
+        let server = make_quic_endpoint(&SigningKey::from_bytes(&[67; 32]), 0).unwrap();
+        let client = make_quic_endpoint(&SigningKey::from_bytes(&[68; 32]), 0).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (signaling, _received) = mpsc::channel(1);
+        let (voice, _audio) = mpsc::channel(1);
+        let sinks = RelayInboundSinks {
+            signaling,
+            voice,
+            game: None,
+            video: None,
+            content_audio: None,
+        };
+        let hold = VoiceUplinkHold::new();
+        hold.extend(Duration::from_secs(30));
+        let (relay, connection) = tokio::time::timeout(Duration::from_secs(5), async {
+            let connecting = QuicRelayClient::connect(
+                &client,
+                "test-node",
+                "127.0.0.1",
+                port,
+                sinks,
+                false,
+                Arc::clone(&hold),
+            );
+            let accepting = async { server.accept().await.unwrap().await.unwrap() };
+            tokio::join!(connecting, accepting)
+        })
+        .await
+        .expect("relay handshake");
+        let relay = relay.expect("connect");
+        let file = br#"{"type":"sfu_file_chunk","n":1}"#;
+        assert!(relay.send_signaling(file));
+        assert!(
+            relay.send_room_audio(b"voice"),
+            "voice datagrams stay on their own path while file bytes wait"
+        );
+        let datagram = tokio::time::timeout(Duration::from_secs(1), connection.read_datagram())
+            .await
+            .expect("voice datagram")
+            .unwrap();
+        assert_eq!(&datagram[2..], b"voice");
+
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let mut header = [0u8; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        assert_eq!(u32::from_be_bytes(header), RELAY_SIGNAL_STREAM_MAGIC);
+        let early =
+            tokio::time::timeout(Duration::from_millis(150), recv.read_exact(&mut header)).await;
+        assert!(
+            early.is_err(),
+            "the file chunk must not be written while voice holds the uplink"
+        );
+        hold.release();
+        tokio::time::timeout(Duration::from_secs(1), recv.read_exact(&mut header))
+            .await
+            .expect("file frame after the hold")
+            .unwrap();
+        let mut frame = vec![0u8; u32::from_be_bytes(header) as usize];
+        recv.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, file);
+        let _ = send.finish();
+        relay.close();
         server.close(0u32.into(), b"test complete");
         client.close(0u32.into(), b"test complete");
     }

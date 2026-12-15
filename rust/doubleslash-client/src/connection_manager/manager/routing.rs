@@ -87,6 +87,13 @@ impl ConnectionManager {
         )
     }
 
+    /// Voice owns the uplink, or room voice is on the WebSocket after relay
+    /// datagrams failed. These payloads retry on the QUIC stream instead of
+    /// joining that socket.
+    fn file_stays_off_websocket(&self, msg_type: &MessageType) -> bool {
+        Self::is_ordered_file_payload(msg_type) && self.voice_hold.blocks_file_on_websocket()
+    }
+
     /// Returns `true` when the frame was handed to a transport. `false` means
     /// it was not sent (quota, no path, serialize error) and a file pump must
     /// retry rather than skip ahead.
@@ -427,6 +434,9 @@ impl ConnectionManager {
                         );
                     }
                 }
+                if self.file_stays_off_websocket(&msg_type) {
+                    return false;
+                }
                 match self.supernodes.get(&sn_id) {
                     Some(sn) if sn.connected => {
                         if sn.send_tx.try_send(WsMessage::Text(json.clone())).is_err() {
@@ -459,6 +469,12 @@ impl ConnectionManager {
                     }
                 }
             }
+        }
+
+        // Voice is on this uplink, or room voice fell back onto the WebSocket.
+        // A chunk there is written ahead of the next Opus frame.
+        if self.file_stays_off_websocket(&msg_type) {
+            return false;
         }
 
         // Fall back: deliver via supernode WebSocket relay (path for untargeted

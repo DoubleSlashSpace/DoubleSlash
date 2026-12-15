@@ -149,6 +149,42 @@ identity/device claims. The client binds a dual-stack UDP socket with
 port moves to the next port instead of opening an overlapping IPv4 socket.
 Dialers accept IPv4 and bare/bracketed IPv6 literals.
 
+Direct voice, video and shared audio go straight to Quinn's datagram
+buffer on the selected endpoint. Reliable frames use a separate 128-entry
+queue. A direct signaling frame larger than 4 MiB ends that peer session.
+Ordinary stream EOF leaves the session available for other streams.
+On receive, direct voice, video and shared audio have separate queues
+of 64, 256 and 32 datagrams. A full queue drops incoming datagrams.
+Voice expires after 120 ms in the queue and other media after 250 ms.
+The manager still checks the endpoint, selected device and feature quota.
+
+Direct and relay signaling streams allow ten seconds to open or make
+write progress. Each partial write restarts the timer. A stalled direct
+writer ends the peer session. A stalled relay writer retires the signaling
+stream while leaving media available. Queuing a frame does not confirm
+delivery. The transport does not replay partially written frames.
+
+The client shares bounded relay queues across nodes. Reliable chat and file
+signaling waits for space in a 32-frame queue (up to 8 MiB of queued payload).
+If either direction of the signaling stream closes, subsequent sends can
+fall back to WebSocket while the relay continues carrying datagrams.
+Voice, video, shared audio and game datagrams have separate queues of 64,
+256, 32 and 64 entries respectively. Full queues drop incoming datagrams.
+The manager discards voice queued for over 120 ms and other datagrams
+queued for over 250 ms.
+
+Client WebSocket writes have a ten-second deadline. A network change
+can interrupt an outstanding HELLO proof wait or session write and
+trigger an immediate redial.
+
+The manager checks the generation of each WebSocket task and relay dial
+before accepting its events. Replacement or removal cancels the pending
+dial and late completions close their own connection. A full grant during
+a portal-only dial schedules a full dial at the granted address once the
+guest attempt finishes. A room join that cannot be queued locally reports
+failure and retains pending Space credentials. Only successful submissions
+count toward a live failover fan-out.
+
 A trusted connected node coordinates UDP hole punching through validated,
 expiring registrations and a shared dial time; no STUN is used. Direct calls
 allow five seconds for direct QUIC before requesting a temporary private SFU room

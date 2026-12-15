@@ -2406,6 +2406,9 @@ impl ConnectionManager {
             );
             return;
         }
+        // File chunks share this uplink. Hold them off the wire for the tail
+        // of this frame before the datagram or the WebSocket fallback is sent.
+        self.voice_hold.note_voice();
 
         // Fast path: relay datagram (no TCP head-of-line blocking), unless we're
         // in a WS cooldown after repeated relay failures (anti-thrash). The Arc
@@ -2413,6 +2416,9 @@ impl ConnectionManager {
         let try_relay = self.room_relay_cooldown_frames == 0;
         if self.room_relay_cooldown_frames > 0 {
             self.room_relay_cooldown_frames -= 1;
+            if self.room_relay_cooldown_frames == 0 {
+                self.voice_hold.set_ws_cooldown(false);
+            }
         }
         let relay = if try_relay {
             self.quic_relays
@@ -2434,6 +2440,7 @@ impl ConnectionManager {
             if self.room_relay_fail_streak >= 5 {
                 self.room_relay_cooldown_frames = 150;
                 self.room_relay_fail_streak = 0;
+                self.voice_hold.set_ws_cooldown(true);
                 debug!("[room.audio.sfu] relay datagram unhealthy; using WS for ~3 s");
             }
         }

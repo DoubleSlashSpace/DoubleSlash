@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 use doubleslash_features::DeviceId;
 use rand::RngCore;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 
 use super::ConnectionManager;
-use crate::connection_manager::{internal::PeerOutbound, ConnectionEvent};
+use crate::connection_manager::{internal::PeerSender, ConnectionEvent};
 use crate::protocol::{MessageType, SignalingMessage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,7 +273,7 @@ impl ConnectionManager {
                 .is_some_and(|call| call.phase == Phase::Active && call.remote == device)
     }
 
-    pub(super) fn direct_media_sender(&self, peer: &str) -> Option<mpsc::Sender<PeerOutbound>> {
+    pub(super) fn direct_media_sender(&self, peer: &str) -> Option<PeerSender> {
         if self.peer_store.read().is_blocked(peer) {
             return None;
         }

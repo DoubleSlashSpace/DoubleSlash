@@ -44,7 +44,7 @@ use crate::peer_store::PeerStore;
 use crate::protocol::{MessageType, SignalingMessage};
 use crate::quic_relay_client::{
     QuicRelayClient, RelayContentAudioInbound, RelayGameInbound, RelaySignalingInbound,
-    RelayVideoInbound,
+    RelayVideoInbound, TimedDatagram, VoiceUplinkHold,
 };
 use crate::web_app_client::{self, WebAppResponse};
 
@@ -105,7 +105,8 @@ pub(super) const ROOM_JOIN_RETRY_TICK_MS: u64 = 250;
 ///
 /// 20 ms × `ROOM_FILE_CHUNK_BUDGET` (8) × 64 KiB ≈ 25 MB/s of headroom, well
 /// above the 8 MB/s `room.file.v1` quota — so the quota paces the transfer and
-/// this tick just keeps the relay queue fed without bursting.
+/// this tick just keeps the relay queue fed without bursting. While voice
+/// frames are going out the pump uses budget 0; see [`VoiceUplinkHold`].
 pub(super) const ROOM_FILE_PUMP_TICK_MS: u64 = 20;
 /// Base delay before the first `room_absent` join retry.
 pub(super) const ROOM_JOIN_RETRY_BASE_MS: u64 = 500;
@@ -222,6 +223,10 @@ pub struct ConnectionManager {
     /// Internal event channel (QUIC tasks + WS tasks → this manager task).
     internal_tx: mpsc::Sender<InternalEvent>,
     internal_rx: mpsc::Receiver<InternalEvent>,
+    direct_media: super::quic::MediaSenders,
+    direct_voice_rx: mpsc::Receiver<TimedDatagram<InternalEvent>>,
+    direct_video_rx: mpsc::Receiver<TimedDatagram<InternalEvent>>,
+    direct_content_audio_rx: mpsc::Receiver<TimedDatagram<InternalEvent>>,
     /// Pending invite initiations: invite_id → invite data awaiting
     /// `INVITE_HANDSHAKE_ACCEPT` from the other party.
     pending_invites: HashMap<String, PendingInvite>,
@@ -314,24 +319,28 @@ pub struct ConnectionManager {
     /// Remaining frames to send room audio over WS before re-trying the relay.
     /// Avoids per-frame relay/WS thrashing when the relay path is unhealthy.
     room_relay_cooldown_frames: u32,
+    /// File chunks stay off the shared uplink while voice frames are going out.
+    voice_hold: Arc<VoiceUplinkHold>,
     /// Sender handed to each [`QuicRelayClient`] so inbound `room.audio.sfu`
     /// datagrams (signed `SfuAudio` JSON) are re-injected on the normal
     /// inbound path. Cloned per relay connection.
-    relay_signaling_tx: mpsc::UnboundedSender<RelaySignalingInbound>,
+    relay_voice_tx: mpsc::Sender<TimedDatagram<RelaySignalingInbound>>,
+    relay_voice_rx: mpsc::Receiver<TimedDatagram<RelaySignalingInbound>>,
+    relay_signaling_tx: mpsc::Sender<RelaySignalingInbound>,
     /// Receiver side of [`Self::relay_signaling_tx`], polled in the run loop.
-    relay_signaling_rx: mpsc::UnboundedReceiver<RelaySignalingInbound>,
+    relay_signaling_rx: mpsc::Receiver<RelaySignalingInbound>,
     /// Sender for opaque portal `game.relay.v1` datagrams from the relay.
-    relay_game_tx: mpsc::UnboundedSender<RelayGameInbound>,
+    relay_game_tx: mpsc::Sender<TimedDatagram<RelayGameInbound>>,
     /// Receiver side of [`Self::relay_game_tx`], polled in the run loop.
-    relay_game_rx: mpsc::UnboundedReceiver<RelayGameInbound>,
+    relay_game_rx: mpsc::Receiver<TimedDatagram<RelayGameInbound>>,
     /// Sender for inbound `room.video.sfu` fragments from the relay.
-    relay_video_tx: mpsc::UnboundedSender<RelayVideoInbound>,
+    relay_video_tx: mpsc::Sender<TimedDatagram<RelayVideoInbound>>,
     /// Receiver side of [`Self::relay_video_tx`], polled in the run loop.
-    relay_video_rx: mpsc::UnboundedReceiver<RelayVideoInbound>,
+    relay_video_rx: mpsc::Receiver<TimedDatagram<RelayVideoInbound>>,
     /// Sender for inbound `room.audio.content.sfu` frames from the relay.
-    relay_content_audio_tx: mpsc::UnboundedSender<RelayContentAudioInbound>,
+    relay_content_audio_tx: mpsc::Sender<TimedDatagram<RelayContentAudioInbound>>,
     /// Receiver side of [`Self::relay_content_audio_tx`].
-    relay_content_audio_rx: mpsc::UnboundedReceiver<RelayContentAudioInbound>,
+    relay_content_audio_rx: mpsc::Receiver<TimedDatagram<RelayContentAudioInbound>>,
     /// Sender-keys group keying for E2E room audio + room chat. The room's
     /// elected keyer (see [`Self::sync_room_membership`]) generates/rotates
     /// epoch keys and seals them to members over `SfuGroupKey`; every member
@@ -581,13 +590,16 @@ impl ConnectionManager {
     ) {
         let (event_tx, event_rx) = mpsc::channel::<ConnectionEvent>(1024);
         let (cmd_tx, cmd_rx) = mpsc::channel::<ConnectionCommand>(64);
+        let (voice, direct_voice_rx) = mpsc::channel(64);
+        let (video, direct_video_rx) = mpsc::channel(256);
+        let (content_audio, direct_content_audio_rx) = mpsc::channel(32);
         let (internal_tx, internal_rx) = mpsc::channel::<InternalEvent>(128);
-        let (relay_signaling_tx, relay_signaling_rx) =
-            mpsc::unbounded_channel::<RelaySignalingInbound>();
-        let (relay_game_tx, relay_game_rx) = mpsc::unbounded_channel::<RelayGameInbound>();
-        let (relay_video_tx, relay_video_rx) = mpsc::unbounded_channel::<RelayVideoInbound>();
-        let (relay_content_audio_tx, relay_content_audio_rx) =
-            mpsc::unbounded_channel::<RelayContentAudioInbound>();
+        // 32 x 256 KiB caps queued reliable payloads at 8 MiB across nodes.
+        let (relay_signaling_tx, relay_signaling_rx) = mpsc::channel(32);
+        let (relay_voice_tx, relay_voice_rx) = mpsc::channel(64);
+        let (relay_game_tx, relay_game_rx) = mpsc::channel(64);
+        let (relay_video_tx, relay_video_rx) = mpsc::channel(256);
+        let (relay_content_audio_tx, relay_content_audio_rx) = mpsc::channel(32);
 
         let mgr = Self {
             device_id: None,
@@ -613,6 +625,14 @@ impl ConnectionManager {
             network_handover: None,
             internal_tx,
             internal_rx,
+            direct_media: super::quic::MediaSenders {
+                voice,
+                video,
+                content_audio,
+            },
+            direct_voice_rx,
+            direct_video_rx,
+            direct_content_audio_rx,
             pending_invites: HashMap::new(),
             issued_invites: HashMap::new(),
             file_mgr: FileTransferManager::new(),
@@ -639,6 +659,8 @@ impl ConnectionManager {
             pending_private_room_joins: HashSet::new(),
             pending_private_room_subscribes: HashSet::new(),
             pending_room_invite_entries: HashMap::new(),
+            relay_voice_tx,
+            relay_voice_rx,
             relay_signaling_tx,
             relay_signaling_rx,
             relay_game_tx,
@@ -649,6 +671,7 @@ impl ConnectionManager {
             relay_content_audio_rx,
             room_relay_fail_streak: 0,
             room_relay_cooldown_frames: 0,
+            voice_hold: VoiceUplinkHold::new(),
             group_keys: SenderKeysGroup::new(),
             room_group_members: HashMap::new(),
             room_voice_members: HashMap::new(),
@@ -727,6 +750,36 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(super) fn test_file_mgr(&mut self) -> &mut FileTransferManager {
         &mut self.file_mgr
+    }
+
+    /// Test-only: one pump tick, including the voice-hold budget.
+    #[cfg(test)]
+    pub(super) async fn test_pump_files(&mut self) {
+        self.pump_room_file_streams().await;
+    }
+
+    /// Test-only: hold file bytes off the uplink for `hold`.
+    #[cfg(test)]
+    pub(super) fn test_hold_voice(&self, hold: Duration) {
+        self.voice_hold.extend(hold);
+    }
+
+    /// Test-only: clear the voice hold and the WebSocket cooldown flag.
+    #[cfg(test)]
+    pub(super) fn test_release_voice_hold(&self) {
+        self.voice_hold.release();
+    }
+
+    /// Test-only: clear the wire deadline and leave the WebSocket cooldown flag.
+    #[cfg(test)]
+    pub(super) fn test_release_voice_wire(&self) {
+        self.voice_hold.release_wire();
+    }
+
+    /// Test-only: room voice is on the WebSocket.
+    #[cfg(test)]
+    pub(super) fn test_set_voice_ws_cooldown(&self, active: bool) {
+        self.voice_hold.set_ws_cooldown(active);
     }
 
     /// Test-only: what `ConnectionCommand::SendSfuFile` runs.
@@ -810,6 +863,7 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(super) fn test_add_peer_session(&mut self, peer_id: &str) -> mpsc::Receiver<PeerOutbound> {
         let (out_tx, out_rx) = mpsc::channel::<PeerOutbound>(64);
+        let out_tx = super::internal::PeerSender::Capture(out_tx);
         self.peers.insert(
             peer_id.to_owned(),
             PeerConnection {
@@ -1632,6 +1686,21 @@ impl ConnectionManager {
                 Some(ev) = self.internal_rx.recv() => {
                     self.handle_internal_event(ev).await;
                 }
+                Some((at, event)) = self.direct_voice_rx.recv() => {
+                    if at.elapsed() <= Duration::from_millis(120) {
+                        self.handle_internal_event(event).await;
+                    }
+                }
+                Some((at, event)) = self.direct_video_rx.recv() => {
+                    if at.elapsed() <= Duration::from_millis(250) {
+                        self.handle_internal_event(event).await;
+                    }
+                }
+                Some((at, event)) = self.direct_content_audio_rx.recv() => {
+                    if at.elapsed() <= Duration::from_millis(250) {
+                        self.handle_internal_event(event).await;
+                    }
+                }
                 // Inbound signed signaling frames forwarded over a QUIC relay —
                 // `SfuAudio` datagrams plus `room.chat.v1` / `room.file.v1`
                 // frames from the reliable signaling stream. Re-inject each on
@@ -1640,13 +1709,20 @@ impl ConnectionManager {
                 Some(frame) = self.relay_signaling_rx.recv() => {
                     self.handle_relay_reinject(frame).await;
                 }
-                Some(game) = self.relay_game_rx.recv() => {
+                Some((at, frame)) = self.relay_voice_rx.recv() => {
+                    if at.elapsed() <= Duration::from_millis(120) {
+                        self.handle_relay_reinject(frame).await;
+                    }
+                }
+                Some((at, game)) = self.relay_game_rx.recv() => {
+                    if at.elapsed() > Duration::from_millis(250) { continue; }
                     self.emit_event(ConnectionEvent::PortalGameDatagram {
                         supernode_id: game.supernode_id,
                         payload: game.payload,
                     });
                 }
-                Some(video) = self.relay_video_rx.recv() => {
+                Some((at, video)) = self.relay_video_rx.recv() => {
+                    if at.elapsed() > Duration::from_millis(250) { continue; }
                     // Charge inbound quota per fragment, against the relaying
                     // supernode: a flooding sender must be shed before we
                     // buffer its bytes. The real sender is not known until the
@@ -1669,7 +1745,8 @@ impl ConnectionManager {
                         self.accept_video_fragment(&sn, &video.fragment, true).await;
                     }
                 }
-                Some(item) = self.relay_content_audio_rx.recv() => {
+                Some((at, item)) = self.relay_content_audio_rx.recv() => {
+                    if at.elapsed() > Duration::from_millis(250) { continue; }
                     // Charged against the relaying supernode for the same
                     // reason video is: the real sender is not known until the
                     // frame parses, and metering a self-declared id would let
@@ -1750,18 +1827,26 @@ impl ConnectionManager {
     /// Chunks are pulled from disk a few at a time rather than all at once, so
     /// a 250 MB file neither materializes as thousands of base64 frames nor
     /// swamps the relay's 512-slot signaling queue.
+    fn file_pump_budget(&self) -> usize {
+        if self.voice_hold.blocks_file_wire() {
+            0
+        } else {
+            crate::file_transfer::ROOM_FILE_CHUNK_BUDGET
+        }
+    }
+
     async fn pump_room_file_streams(&mut self) {
+        // While voice is on this uplink, generate nothing. A budget of one
+        // chunk per tick is still megabytes per second and refills the socket.
+        let budget = self.file_pump_budget();
         // 1:1 streams (core.file.v1) ride the same pacing.
         for tid in self.file_mgr.active_outbound_streams() {
-            let (evs, _done) = self
-                .file_mgr
-                .pump_stream(&tid, crate::file_transfer::ROOM_FILE_CHUNK_BUDGET);
+            let (evs, _done) = self.file_mgr.pump_stream(&tid, budget);
             if !evs.is_empty() {
                 self.dispatch_transfer_events(evs).await;
             }
         }
         for tid in self.room_file_mgr.active_outbound_streams() {
-            let budget = crate::file_transfer::ROOM_FILE_CHUNK_BUDGET;
             if let Some(slices) = self.room_file_mgr.pump_room_pulls(&tid, budget) {
                 // Each requester keeps the host that accepted their download.
                 // An offer with no pulls still uses the single cursor below.
@@ -2623,10 +2708,12 @@ impl ConnectionManager {
         let endpoint = endpoint.clone();
         let generation = self.next_transport_generation();
         let internal_tx = self.internal_tx.clone();
+        let relay_voice_tx = self.relay_voice_tx.clone();
         let relay_signaling_tx = self.relay_signaling_tx.clone();
         let relay_game_tx = self.relay_game_tx.clone();
         let relay_video_tx = self.relay_video_tx.clone();
         let relay_content_audio_tx = self.relay_content_audio_tx.clone();
+        let voice_hold = Arc::clone(&self.voice_hold);
         let sn_id_for_task = supernode_id.clone();
         let task = tokio::spawn(async move {
             let client = match QuicRelayClient::connect(
@@ -2636,11 +2723,13 @@ impl ConnectionManager {
                 relay_port,
                 crate::quic_relay_client::RelayInboundSinks {
                     signaling: relay_signaling_tx,
+                    voice: relay_voice_tx,
                     game: Some(relay_game_tx),
                     video: Some(relay_video_tx),
                     content_audio: Some(relay_content_audio_tx),
                 },
                 portal_only,
+                voice_hold,
             )
             .await
             {

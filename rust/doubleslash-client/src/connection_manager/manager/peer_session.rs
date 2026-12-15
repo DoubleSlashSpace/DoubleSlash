@@ -1,6 +1,7 @@
 //! Direct QUIC peer sessions: connect, aliases, reconnect, audio datagrams.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -347,6 +348,8 @@ impl ConnectionManager {
 
         let peer_id_owned = peer_id.to_owned();
         let internal_tx = self.internal_tx.clone();
+        let media = self.direct_media.clone();
+        let voice_hold = Arc::clone(&self.voice_hold);
 
         tokio::spawn(async move {
             // Quinn server_name is arbitrary for self-signed certs; we verify by peer_id.
@@ -415,7 +418,7 @@ impl ConnectionManager {
                 "QUIC connected to {addr} (peer {})",
                 &peer_id_owned[..8.min(peer_id_owned.len())]
             );
-            run_quic_peer_session(connection, peer_id_owned, internal_tx).await;
+            run_quic_peer_session(connection, peer_id_owned, internal_tx, media, voice_hold).await;
         });
 
         // Register as connecting
@@ -539,6 +542,8 @@ impl ConnectionManager {
 
     pub(super) async fn handle_incoming_quic(&mut self, incoming: quinn::Incoming) {
         let internal_tx = self.internal_tx.clone();
+        let media = self.direct_media.clone();
+        let voice_hold = Arc::clone(&self.voice_hold);
 
         tokio::spawn(async move {
             let connection = match incoming.await {
@@ -574,7 +579,7 @@ impl ConnectionManager {
                 connection.remote_address(),
                 &peer_id[..8.min(peer_id.len())]
             );
-            run_quic_peer_session(connection, peer_id, internal_tx).await;
+            run_quic_peer_session(connection, peer_id, internal_tx, media, voice_hold).await;
         });
     }
 
@@ -701,6 +706,7 @@ impl ConnectionManager {
         // Real QUIC datagrams (not a per-frame uni stream). Same wire layout as
         // before: `[AUDIO_TAG][id_len][peer_id][opus]`.
         if let Some(qtx) = self.direct_media_sender(peer_id) {
+            self.voice_hold.note_voice();
             let id_bytes = peer_id.as_bytes();
             let mut frame = Vec::with_capacity(2 + id_bytes.len() + opus_data.len());
             frame.push(AUDIO_CHANNEL_TAG);
@@ -1278,16 +1284,33 @@ mod tests {
                         peer_id, out_tx, ..
                     } => {
                         assert_eq!(peer_id, remote.peer_id());
+                        // Without yielding, fill the entire reliable channel.
+                        // Media must still go straight to this endpoint.
+                        use crate::connection_manager::internal::PeerOutbound;
+                        for _ in 0..128 {
+                            out_tx.try_send(PeerOutbound::Reliable(vec![1])).unwrap();
+                        }
+                        assert!(out_tx.try_send(PeerOutbound::Reliable(vec![2])).is_err());
                         out_tx
-                            .send(crate::connection_manager::internal::PeerOutbound::Datagram(
-                                b"direct".to_vec(),
-                            ))
-                            .await
+                            .try_send(PeerOutbound::Datagram(b"direct".to_vec()))
                             .unwrap();
                         assert_eq!(
                             connection.read_datagram().await.unwrap().as_ref(),
                             b"direct"
                         );
+                        // Full inbound video must not block voice or control traffic.
+                        use doubleslash_features::channel_frame::{AUDIO_TAG, VIDEO_TAG};
+                        let video = manager.direct_media.video.clone();
+                        let _full = video.try_reserve_many(video.max_capacity()).unwrap();
+                        connection.send_datagram(vec![VIDEO_TAG, 1].into()).unwrap();
+                        connection.send_datagram(vec![AUDIO_TAG, 2].into()).unwrap();
+                        assert!(matches!(manager.direct_voice_rx.recv().await,
+                            Some((_, InternalEvent::QuicSignalingData { data, .. })) if data == [AUDIO_TAG, 2]));
+                        // An oversized frame must close the session with the sender held.
+                        let mut stream = connection.open_uni().await.unwrap();
+                        stream.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
+                        connection.closed().await;
+                        assert!(out_tx.try_send(PeerOutbound::Datagram(vec![1])).is_err());
                         break;
                     }
                     InternalEvent::QuicDisconnected { .. } => panic!("IPv6 dial failed"),

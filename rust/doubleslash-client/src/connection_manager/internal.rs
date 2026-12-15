@@ -40,14 +40,55 @@ pub(super) enum PeerOutbound {
     Datagram(Vec<u8>),
 }
 
+/// Keep both paths tied to the same selected device and connection.
+/// Datagrams go straight to Quinn's bounded datagram buffer, even while
+/// reliable writes are waiting for stream credit.
+#[derive(Clone, Debug)]
+pub(super) enum PeerSender {
+    Live {
+        reliable: mpsc::Sender<Vec<u8>>,
+        connection: quinn::Connection,
+    },
+    #[cfg(test)]
+    Capture(mpsc::Sender<PeerOutbound>),
+}
+
+impl PeerSender {
+    pub(super) fn try_send(&self, msg: PeerOutbound) -> Result<(), ()> {
+        match self {
+            Self::Live {
+                reliable,
+                connection,
+            } => match msg {
+                PeerOutbound::Reliable(bytes) => reliable.try_send(bytes).map_err(|_| ()),
+                PeerOutbound::Datagram(bytes) => {
+                    connection.send_datagram(bytes.into()).map_err(|_| ())
+                }
+            },
+            #[cfg(test)]
+            Self::Capture(tx) => tx.try_send(msg).map_err(|_| ()),
+        }
+    }
+
+    fn same_channel(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Live { reliable: a, .. }, Self::Live { reliable: b, .. }) => a.same_channel(b),
+            #[cfg(test)]
+            (Self::Capture(a), Self::Capture(b)) => a.same_channel(b),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PeerConnection {
     pub(super) peer_id: String,
     pub(super) state: PeerConnectionState,
     /// Outbound path into `run_quic_peer_session` (reliable + datagram).
-    pub(super) quic_out_tx: Option<mpsc::Sender<PeerOutbound>>,
+    pub(super) quic_out_tx: Option<PeerSender>,
     pub(super) connected_at: Option<Instant>,
-    pub(super) endpoints: BTreeMap<Option<DeviceId>, (usize, mpsc::Sender<PeerOutbound>)>,
+    pub(super) endpoints: BTreeMap<Option<DeviceId>, (usize, PeerSender)>,
 }
 
 impl PeerConnection {
@@ -61,11 +102,7 @@ impl PeerConnection {
         }
     }
 
-    pub(super) fn register_endpoint(
-        &mut self,
-        endpoint: DirectEndpoint,
-        tx: mpsc::Sender<PeerOutbound>,
-    ) -> bool {
+    pub(super) fn register_endpoint(&mut self, endpoint: DirectEndpoint, tx: PeerSender) -> bool {
         if endpoint.device.is_some()
             && !self.endpoints.contains_key(&endpoint.device)
             && self
@@ -124,7 +161,7 @@ pub(super) enum InternalEvent {
     QuicConnected {
         peer_id: String,
         endpoint: DirectEndpoint,
-        out_tx: mpsc::Sender<PeerOutbound>,
+        out_tx: PeerSender,
     },
     QuicDisconnected {
         peer_id: String,
