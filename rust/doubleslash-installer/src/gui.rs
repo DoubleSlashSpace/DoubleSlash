@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 const LOGO_BYTES: &[u8] = include_bytes!("../../doubleslash-client/qml/icons/logo-full.svg");
 const ICO_BYTES: &[u8] = include_bytes!("../../../assets/doubleslash.ico");
+const NIGHTLY_ICO_BYTES: &[u8] = include_bytes!("../../../assets/doubleslash-nightly.ico");
 
 /// Match the native client's Discord-dark palette (`Theme.qml`).
 fn apply_dark_theme(ctx: &egui::Context) {
@@ -197,7 +198,7 @@ pub fn run_gui(config: GuiConfig) -> anyhow::Result<()> {
         installer_update_started: false,
     }));
 
-    let icon = load_icon_data();
+    let icon = load_icon_data(nightly);
     let window_size = if config.splash_update || config.auto_launch {
         // LaunchPrompt needs room for version + datetime + hash + buttons.
         [420.0, 340.0]
@@ -234,8 +235,14 @@ pub fn run_gui(config: GuiConfig) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
 }
 
-fn load_icon_data() -> Option<egui::IconData> {
-    let img = image::load_from_memory(ICO_BYTES).ok()?.to_rgba8();
+/// The window icon: blue for the nightly channel, red for stable.
+fn load_icon_data(nightly: bool) -> Option<egui::IconData> {
+    let bytes = if nightly {
+        NIGHTLY_ICO_BYTES
+    } else {
+        ICO_BYTES
+    };
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     Some(egui::IconData {
         width: img.width(),
         height: img.height(),
@@ -1306,7 +1313,7 @@ fn run_download_and_install(
         ctx.request_repaint();
 
         let installer_exe = state::installer_path(&base_dir, nightly);
-        shortcuts::create_shortcuts_for_launcher(&installer_exe)?;
+        shortcuts::create_shortcuts_for_launcher(&installer_exe, nightly)?;
     }
 
     // 9. Update state for the Complete page
@@ -1611,7 +1618,7 @@ fn run_local_install(app_state: &Arc<Mutex<AppState>>, ctx: &egui::Context) -> a
         ctx.request_repaint();
 
         let installer_exe = state::installer_path(&base_dir, nightly);
-        shortcuts::create_shortcuts_for_launcher(&installer_exe)?;
+        shortcuts::create_shortcuts_for_launcher(&installer_exe, nightly)?;
     }
 
     // Update state for Complete page

@@ -1,5 +1,10 @@
 include!("../build_version.rs");
 
+#[cfg(any(windows, feature = "qt-ui"))]
+mod channel {
+    include!("../build_channel.rs");
+}
+
 // build.rs — doubleslash-client build script.
 //
 // When the `qt-ui` feature is enabled, this script invokes the cxx-qt
@@ -174,7 +179,7 @@ fn main() {
         res.set("FileVersion", &product_version);
         res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
         res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
-        res.set_icon("../../assets/doubleslash.ico");
+        res.set_icon(channel::channel_icon());
         if let Err(e) = res.compile() {
             eprintln!("cargo:warning=Failed to set Windows resource: {e}");
         }
@@ -483,7 +488,7 @@ fn build_qt_ui() {
             .qml_files(qml_files),
     )
     .qrc("icons.qrc")
-    .qrc("assets.qrc")
+    .qrc(write_assets_qrc())
     .qt_module("Qml")
     .qt_module("Quick")
     .qt_module("QuickControls2")
@@ -567,6 +572,41 @@ fn build_qt_ui() {
     compile_qml_startup_cpp();
     // Video sink C++ is compiled earlier (before CxxQtBuilder) so we can gate
     // `cfg(qt_multimedia)` on a successful shim build.
+}
+
+/// Writes the `/assets` resource file into OUT_DIR and returns its path.
+///
+/// `:/assets/doubleslash.ico` (the window, taskbar, and tray icon) is the icon
+/// of this build's channel: blue on a nightly build, red otherwise. The file is
+/// rewritten only when its text changes, so its timestamp does not make Cargo
+/// rerun this script on every build.
+#[cfg(feature = "qt-ui")]
+fn write_assets_qrc() -> std::path::PathBuf {
+    let env_dir = |name: &str| {
+        std::env::var(name)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let manifest_dir = env_dir("CARGO_MANIFEST_DIR");
+    let icon = manifest_dir.join(channel::channel_icon());
+    let icon = std::fs::canonicalize(&icon)
+        .unwrap_or_else(|e| panic!("application icon {}: {e}", icon.display()));
+    // rcc reads a forward-slash path; strip the `\\?\` prefix canonicalize adds on Windows.
+    let icon = icon.to_string_lossy().replace('\\', "/");
+    let icon = icon
+        .trim_start_matches("//?/")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;");
+    let qrc = format!(
+        "<!DOCTYPE RCC>\n<RCC version=\"1.0\">\n    <qresource prefix=\"/assets\">\n        \
+         <file alias=\"doubleslash.ico\">{icon}</file>\n    </qresource>\n</RCC>\n"
+    );
+    let out_dir = env_dir("OUT_DIR");
+    let path = out_dir.join("assets.qrc");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(qrc.as_str()) {
+        std::fs::write(&path, qrc).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    }
+    path
 }
 
 #[cfg(feature = "qt-ui")]

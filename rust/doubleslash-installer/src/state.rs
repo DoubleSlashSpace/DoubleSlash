@@ -314,7 +314,10 @@ pub fn update_installed_launcher(
 ) -> Result<()> {
     self_copy(base_dir, nightly)?;
     if refresh_shortcuts {
-        crate::shortcuts::create_shortcuts_for_launcher(&installer_path(base_dir, nightly))?;
+        crate::shortcuts::create_shortcuts_for_launcher(
+            &installer_path(base_dir, nightly),
+            nightly,
+        )?;
     }
     Ok(())
 }

@@ -127,7 +127,11 @@ if [ -n "$ICON_SRC" ]; then
     cp "$ICON_SRC" "$APPDIR/doubleslash.png"
     cp "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/doubleslash.png"
 elif [ -f "$ROOT/assets/doubleslash.ico" ]; then
+    # Nightly builds (DOUBLESLASH_BUILD_ID=nightly-*) carry the blue icon.
     ICO_SRC="$ROOT/assets/doubleslash.ico"
+    case "${DOUBLESLASH_BUILD_ID:-}" in
+        nightly*) ICO_SRC="$ROOT/assets/doubleslash-nightly.ico" ;;
+    esac
     if command -v convert &>/dev/null; then
         convert "$ICO_SRC[0]" "$APPDIR/doubleslash.png"
         cp "$APPDIR/doubleslash.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/doubleslash.png"

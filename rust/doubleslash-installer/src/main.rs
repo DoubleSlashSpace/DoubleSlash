@@ -611,7 +611,7 @@ fn run_update_and_relaunch(
 
         if !no_shortcuts {
             let installer_in_base = state::installer_path(base_dir, nightly);
-            shortcuts::create_shortcuts_for_launcher(&installer_in_base)?;
+            shortcuts::create_shortcuts_for_launcher(&installer_in_base, nightly)?;
         }
 
         if launch_after {
@@ -668,7 +668,7 @@ fn run_silent(
 
     if !cli.no_shortcuts {
         let installer_in_base = state::installer_path(base_dir, nightly);
-        shortcuts::create_shortcuts_for_launcher(&installer_in_base)?;
+        shortcuts::create_shortcuts_for_launcher(&installer_in_base, nightly)?;
         log!("Shortcuts created");
     }
 

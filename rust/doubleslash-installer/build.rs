@@ -1,5 +1,10 @@
 include!("../build_version.rs");
 
+#[cfg(windows)]
+mod channel {
+    include!("../build_channel.rs");
+}
+
 fn main() {
     let product_version = stamped_version();
     println!("cargo:rustc-env=DOUBLESLASH_VERSION={product_version}");
@@ -30,7 +35,14 @@ fn main() {
 
         let packed = file_version_u64(&product_version);
         let mut res = winresource::WindowsResource::new();
-        res.set_icon("../../assets/doubleslash.ico");
+        // ID 1 sorts first, so Explorer shows this build's channel icon for the
+        // exe. IDs 2 and 3 are the stable and nightly icons at icon indices 1
+        // and 2, which `shortcuts.rs` names in each shortcut's IconLocation:
+        // a stable installer can switch to the nightly channel, and the
+        // shortcut must still show the channel it launches.
+        res.set_icon(channel::channel_icon());
+        res.set_icon_with_id(channel::STABLE_ICON, "2");
+        res.set_icon_with_id(channel::NIGHTLY_ICON, "3");
         res.set("ProductName", "DoubleSlash");
         res.set("FileDescription", "DoubleSlash Installer / Updater");
         res.set("LegalCopyright", "DoubleSlash Project");
