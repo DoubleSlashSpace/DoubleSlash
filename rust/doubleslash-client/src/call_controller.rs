@@ -69,6 +69,25 @@ const ROOM_AUDIO_SEQ_WINDOW: usize = 256;
 /// One playout tick of voice: each peer with its next frame, or `None` where
 /// Opus should conceal.
 type VoiceSlots = Vec<(String, Option<Vec<u8>>)>;
+
+/// Preserve the first 40 ms of concealment for network jitter, then fade
+/// predictions over 60 ms if a release was abrupt or its tail was lost.
+/// Keep decoding throughout so the next real packet has normal Opus state.
+fn fade_voice_concealment(pcm: &mut [i16; SAMPLES_PER_FRAME], dry_slots: u32) {
+    match dry_slots {
+        0..=2 => {}
+        3..=5 => {
+            let length = 3 * SAMPLES_PER_FRAME;
+            let offset = (dry_slots as usize - 3) * SAMPLES_PER_FRAME;
+            for (i, sample) in pcm.iter_mut().enumerate() {
+                let remaining = length - offset - i - 1;
+                *sample = (i32::from(*sample) * remaining as i32 / length as i32) as i16;
+            }
+        }
+        _ => pcm.fill(0),
+    }
+}
+
 /// Room ABR: only treat underruns above this window ratio as congestion. Higher
 /// than the jitter shrink threshold so sporadic PLC across several speakers
 /// does not pin the loss EMA in the mid band.
@@ -378,6 +397,7 @@ impl AudioPipeline {
         }
 
         let (encoded_tx, encoded_rx) = mpsc::channel::<Vec<u8>>(128);
+        let mut output = VoiceOutput::new(encoded_tx, in_sr);
         let (speaking_tx, speaking_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let (level_tx, level_rx) = tokio::sync::mpsc::unbounded_channel::<f32>();
         let mut capture_accum: Vec<i16> = Vec::with_capacity(SAMPLES_PER_FRAME * 2);
@@ -465,7 +485,7 @@ impl AudioPipeline {
                                 &speaking_tx,
                                 &level_tx,
                                 &mut encoder,
-                                &encoded_tx,
+                                &mut output,
                                 &mut noise_floor_rms,
                                 ns,
                                 ig,
@@ -516,7 +536,7 @@ impl AudioPipeline {
                                 &speaking_tx,
                                 &level_tx,
                                 &mut encoder,
-                                &encoded_tx,
+                                &mut output,
                                 &mut noise_floor_rms,
                                 ns,
                                 ig,
@@ -567,7 +587,7 @@ impl AudioPipeline {
                                 &speaking_tx,
                                 &level_tx,
                                 &mut encoder,
-                                &encoded_tx,
+                                &mut output,
                                 &mut noise_floor_rms,
                                 ns,
                                 ig,
@@ -709,6 +729,7 @@ impl AudioPipeline {
         &mut self,
         peer_id: &str,
         opus_data: Option<&[u8]>,
+        dry_slots: u32,
     ) -> Option<([i16; SAMPLES_PER_FRAME], usize, f32)> {
         if !self.decoders.contains_key(peer_id) {
             let Ok(dec) = OpusDecoder::with_complexity(48_000, 1, self.decoder_complexity) else {
@@ -740,6 +761,9 @@ impl AudioPipeline {
                     }
                 }
 
+                if dry_slots > 0 {
+                    fade_voice_concealment(&mut pcm, dry_slots);
+                }
                 // Compute RMS from decoded PCM (i16 → normalised float),
                 // then apply the same dB-scale used for the local mic capture
                 // so remote levels have comparable visual weight on the ring.
@@ -764,7 +788,7 @@ impl AudioPipeline {
     /// the mic-test loopback, where there is exactly one source. Returns the
     /// normalised RMS level. Multi-party room playout uses [`Self::mix_and_play`].
     fn push_inbound(&mut self, peer_id: &str, opus_data: Option<&[u8]>) -> f32 {
-        let Some((pcm, n, level)) = self.decode_peer(peer_id, opus_data) else {
+        let Some((pcm, n, level)) = self.decode_peer(peer_id, opus_data, 0) else {
             return 0.0;
         };
         // Apply output gain and push the whole frame atomically. Drop the
@@ -797,13 +821,20 @@ impl AudioPipeline {
     fn mix_and_play(
         &mut self,
         frames: &[(String, Option<Vec<u8>>)],
+        voice_gaps: &HashMap<String, u32>,
         mut listen: Option<&mut crate::agent_voice::UtteranceCollector>,
     ) -> (Vec<(String, f32)>, Vec<(String, Vec<i16>)>) {
         let mut decoded: Vec<(usize, [i16; SAMPLES_PER_FRAME])> = Vec::with_capacity(frames.len());
         let mut levels = Vec::with_capacity(frames.len());
         let mut finished = Vec::new();
         for (peer_id, opus) in frames {
-            let Some((pcm, n, level)) = self.decode_peer(peer_id, opus.as_deref()) else {
+            let dry_slots = if opus.is_none() && !is_content_decoder_key(peer_id) {
+                voice_gaps.get(peer_id).copied().unwrap_or_default()
+            } else {
+                0
+            };
+            let Some((pcm, n, level)) = self.decode_peer(peer_id, opus.as_deref(), dry_slots)
+            else {
                 continue;
             };
             if let Some(col) = listen.as_deref_mut() {
@@ -1306,9 +1337,8 @@ pub struct CallController {
     /// Per-peer incoming Opus frame queues for jitter buffering.
     /// Frames are pushed on arrival and popped on the 20 ms playout tick.
     peer_jitter_queues: HashMap<String, VecDeque<Vec<u8>>>,
-    /// Tracks whether a peer has accumulated enough frames to begin playout
-    /// (i.e. has passed the initial buffering phase).
-    peer_playout_started: HashMap<String, bool>,
+    /// First packet arrival, present only until initial buffering completes.
+    peer_buffering_since: HashMap<String, std::time::Instant>,
     /// Empty playout slots per peer since its queue ran dry, not yet known to be
     /// underruns. Settled when the peer's audio resumes, discarded when the peer
     /// went quiet instead (see [`MAX_UNDERRUN_GAP_FRAMES`]).
@@ -1429,7 +1459,7 @@ impl CallController {
             room_peer_last_audio: HashMap::new(),
             room_peer_last_level: HashMap::new(),
             peer_jitter_queues: HashMap::new(),
-            peer_playout_started: HashMap::new(),
+            peer_buffering_since: HashMap::new(),
             peer_dry_slots: HashMap::new(),
             peer_recent_seqs: HashMap::new(),
             room_audio_dupes: 0,
@@ -1614,6 +1644,19 @@ impl CallController {
             self.emit_peer_state(&pid, PeerAudioState::Closed);
         }
         self.peers.clear();
+        // Room speakers need not be in peers. Discard their buffered speech
+        // and sequence windows before a new call can reuse the same IDs.
+        self.peer_jitter_queues.clear();
+        self.peer_buffering_since.clear();
+        self.peer_dry_slots.clear();
+        self.peer_recent_seqs.clear();
+        self.room_peer_last_level.clear();
+        for (peer_id, _) in self.room_peer_last_audio.drain() {
+            let _ = self.event_tx.try_send(CallEvent::RemoteSpeakingChanged {
+                peer_id,
+                speaking: false,
+            });
+        }
         // Content timelines belong to the session that produced them. Carrying
         // one into the next call would anchor the next share's video against a
         // clock from the last one.
@@ -1669,7 +1712,7 @@ impl CallController {
     fn handle_remove_peer(&mut self, peer_id: &str) {
         // Clear any buffered audio + decoder state for this peer.
         self.peer_jitter_queues.remove(peer_id);
-        self.peer_playout_started.remove(peer_id);
+        self.peer_buffering_since.remove(peer_id);
         self.room_peer_last_level.remove(peer_id);
         self.room_peer_last_audio.remove(peer_id);
         self.peer_dry_slots.remove(peer_id);
@@ -1699,6 +1742,11 @@ impl CallController {
     fn handle_room_audio(&mut self, peer_id: String, seq: Option<u64>, opus_data: Vec<u8>) {
         use std::time::{Duration, Instant};
         const PEER_SILENCE_TIMEOUT: Duration = Duration::from_millis(600);
+
+        // Late frames after hangup must not prime the next call or mic test.
+        if !matches!(self.state, CallState::Connecting | CallState::InCall) {
+            return;
+        }
 
         // A client joins the room on *every* supernode it is multi-homed to,
         // and each of those members delivers the room's audio to its own local
@@ -1757,7 +1805,13 @@ impl CallController {
 
         // Enqueue for jitter-buffered playout; decode happens on the 20 ms
         // playout tick so irregular network arrivals don't cause clicks/pops.
-        let queue = self.peer_jitter_queues.entry(peer_id).or_default();
+        let queue = self
+            .peer_jitter_queues
+            .entry(peer_id)
+            .or_insert_with_key(|id| {
+                self.peer_buffering_since.insert(id.clone(), now);
+                VecDeque::new()
+            });
         queue.push_back(opus_data);
         // Cap queue at 8× depth to bound memory under extreme bursts.
         let max_depth = (self.jitter_depth * 8).max(16);
@@ -1772,8 +1826,7 @@ impl CallController {
     /// peers that went silent, whose decoders the caller frees. Needs no audio
     /// device, so the underrun accounting can be tested on its own.
     ///
-    /// - If a peer's queue hasn't yet reached `jitter_depth`, we skip it
-    ///   (initial buffering phase — introduces target_depth × 20 ms latency).
+    /// - Buffer until full or one target depth of time has elapsed.
     /// - Once playout has started, an empty queue triggers Opus PLC so the
     ///   decoder state stays coherent during brief packet-loss gaps. The slot is
     ///   held in `peer_dry_slots`, not yet counted as an underrun.
@@ -1803,16 +1856,16 @@ impl CallController {
                 .map(|q| q.len())
                 .unwrap_or(0);
 
-            let started = *self.peer_playout_started.get(&peer_id).unwrap_or(&false);
-
-            if !started {
-                // Accumulate until we have enough frames to smooth over jitter.
-                if queue_len >= self.jitter_depth {
-                    self.peer_playout_started.insert(peer_id.clone(), true);
-                    // Fall through to pop below.
-                } else {
-                    continue; // Still buffering.
+            if let Some(first) = self.peer_buffering_since.get(&peer_id) {
+                // A short reply may end before the queue fills. Don't save
+                // its packets until the next time this peer speaks.
+                if queue_len < self.jitter_depth
+                    && now.duration_since(*first)
+                        < Duration::from_millis(20 * self.jitter_depth as u64)
+                {
+                    continue;
                 }
+                self.peer_buffering_since.remove(&peer_id);
             }
 
             if queue_len == 0 && !recently_active {
@@ -1840,7 +1893,6 @@ impl CallController {
 
         for peer_id in &to_remove {
             self.peer_jitter_queues.remove(peer_id);
-            self.peer_playout_started.remove(peer_id);
             self.room_peer_last_level.remove(peer_id);
             // It went quiet, so what ran dry before that was the pause.
             self.peer_dry_slots.remove(peer_id);
@@ -1910,7 +1962,7 @@ impl CallController {
             None
         };
         let (levels, finished) = if let Some(ref mut pipeline) = self.audio {
-            pipeline.mix_and_play(&to_decode, listen)
+            pipeline.mix_and_play(&to_decode, &self.peer_dry_slots, listen)
         } else {
             return;
         };
@@ -2694,6 +2746,59 @@ fn apply_noise_gate(frame: &mut [i16], noise_floor: &mut f32, strength_idx: u32)
     }
 }
 
+/// Pace the end of a transmission with the input clock. A sudden stop
+/// otherwise makes the receiver conceal loss using the last voiced frame.
+struct VoiceOutput {
+    tx: mpsc::Sender<Vec<u8>>,
+    input_rate: u32,
+    muted_samples: usize,
+    silence_left: u8,
+}
+
+impl VoiceOutput {
+    fn new(tx: mpsc::Sender<Vec<u8>>, input_rate: u32) -> Self {
+        Self {
+            tx,
+            input_rate,
+            muted_samples: 0,
+            silence_left: 0,
+        }
+    }
+
+    fn encode(&self, encoder: &mut OpusEncoder, frame: &[i16]) -> bool {
+        let mut buf = [0u8; 4096];
+        match encoder.encode(frame, &mut buf) {
+            Ok(n) if n > 0 => self.tx.try_send(buf[..n].to_vec()).is_ok(),
+            Ok(_) => false,
+            Err(e) => {
+                warn!("Opus encode error: {e}");
+                false
+            }
+        }
+    }
+
+    fn send_frame(&mut self, encoder: &mut OpusEncoder, frame: &[i16]) {
+        if self.encode(encoder, frame) {
+            self.muted_samples = 0;
+            self.silence_left = 3;
+        }
+    }
+
+    fn on_mute(&mut self, encoder: &mut OpusEncoder, samples: usize) {
+        if self.silence_left == 0 {
+            return;
+        }
+        // Count input time only. Never feed muted microphone data to Opus.
+        self.muted_samples += samples;
+        let interval = self.input_rate as usize * SAMPLES_PER_FRAME / SAMPLE_RATE as usize;
+        while self.silence_left > 0 && self.muted_samples >= interval {
+            self.muted_samples -= interval;
+            self.silence_left -= 1;
+            self.encode(encoder, &[0; SAMPLES_PER_FRAME]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_capture_mono_f32(
     mono_in: &[f32],
@@ -2710,7 +2815,7 @@ fn process_capture_mono_f32(
     speaking_tx: &tokio::sync::mpsc::UnboundedSender<bool>,
     level_tx: &tokio::sync::mpsc::UnboundedSender<f32>,
     encoder: &mut OpusEncoder,
-    encoded_tx: &mpsc::Sender<Vec<u8>>,
+    output: &mut VoiceOutput,
     noise_floor: &mut f32,
     noise_strength_idx: u32,
     input_gain: f32,
@@ -2730,7 +2835,6 @@ fn process_capture_mono_f32(
     }
 
     // Drain complete 20 ms frames at 48 kHz.
-    let mut opus_buf = [0u8; 4096];
     while capture_accum.len() >= SAMPLES_PER_FRAME {
         let mut frame: Vec<i16> = capture_accum.drain(..SAMPLES_PER_FRAME).collect();
 
@@ -2781,13 +2885,7 @@ fn process_capture_mono_f32(
             }
         }
 
-        match encoder.encode(&frame, &mut opus_buf) {
-            Ok(n) if n > 0 => {
-                let _ = encoded_tx.try_send(opus_buf[..n].to_vec());
-            }
-            Ok(_) => {}
-            Err(e) => warn!("Opus encode error: {e}"),
-        }
+        output.send_frame(encoder, &frame);
     }
 }
 
@@ -2809,7 +2907,7 @@ fn capture_callback_f32(
     speaking_tx: &tokio::sync::mpsc::UnboundedSender<bool>,
     level_tx: &tokio::sync::mpsc::UnboundedSender<f32>,
     encoder: &mut OpusEncoder,
-    encoded_tx: &mpsc::Sender<Vec<u8>>,
+    output: &mut VoiceOutput,
     noise_floor: &mut f32,
     noise_strength_idx: u32,
     input_gain: f32,
@@ -2819,7 +2917,12 @@ fn capture_callback_f32(
     let agent = speak.agent_voice.load(Ordering::Relaxed);
     if muted.load(Ordering::Relaxed) && !agent {
         capture_accum.clear();
+        *resamp_prev = 0.0;
+        *resamp_phase = 0.0;
+        *vad_speaking = false;
+        *vad_below_count = 0;
         *vad_above_count = 0;
+        output.on_mute(encoder, data.len() / in_ch.max(1));
         return;
     }
     // Downmix to mono by averaging interleaved channels.
@@ -2852,7 +2955,7 @@ fn capture_callback_f32(
         speaking_tx,
         level_tx,
         encoder,
-        encoded_tx,
+        output,
         noise_floor,
         noise_strength_idx,
         input_gain,
@@ -2895,7 +2998,7 @@ fn capture_callback_i16(
     speaking_tx: &tokio::sync::mpsc::UnboundedSender<bool>,
     level_tx: &tokio::sync::mpsc::UnboundedSender<f32>,
     encoder: &mut OpusEncoder,
-    encoded_tx: &mpsc::Sender<Vec<u8>>,
+    output: &mut VoiceOutput,
     noise_floor: &mut f32,
     noise_strength_idx: u32,
     input_gain: f32,
@@ -2920,7 +3023,7 @@ fn capture_callback_i16(
         speaking_tx,
         level_tx,
         encoder,
-        encoded_tx,
+        output,
         noise_floor,
         noise_strength_idx,
         input_gain,
@@ -2947,7 +3050,7 @@ fn capture_callback_u16(
     speaking_tx: &tokio::sync::mpsc::UnboundedSender<bool>,
     level_tx: &tokio::sync::mpsc::UnboundedSender<f32>,
     encoder: &mut OpusEncoder,
-    encoded_tx: &mpsc::Sender<Vec<u8>>,
+    output: &mut VoiceOutput,
     noise_floor: &mut f32,
     noise_strength_idx: u32,
     input_gain: f32,
@@ -2975,7 +3078,7 @@ fn capture_callback_u16(
         speaking_tx,
         level_tx,
         encoder,
-        encoded_tx,
+        output,
         noise_floor,
         noise_strength_idx,
         input_gain,
@@ -3234,6 +3337,50 @@ fn play_speaker_test_beep(generation: u64, gate: Arc<AtomicU64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mute_paces_three_zero_frames_only_after_transmission() -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut output = VoiceOutput::new(tx, 44_100);
+        let mut encoder = OpusEncoder::new(SAMPLE_RATE, 1, OpusApp::Voip)?;
+        let mut reference = OpusEncoder::new(SAMPLE_RATE, 1, OpusApp::Voip)?;
+        let mut buf = [0; 4096];
+        output.on_mute(&mut encoder, 44_100);
+        assert!(rx.is_empty());
+
+        for _ in 0..2 {
+            let voice = [5000; SAMPLES_PER_FRAME];
+            output.send_frame(&mut encoder, &voice);
+            let n = reference.encode(&voice, &mut buf)?;
+            assert_eq!(rx.try_recv()?, &buf[..n]);
+            for _ in 0..3 {
+                output.on_mute(&mut encoder, 441);
+                assert!(rx.is_empty());
+                output.on_mute(&mut encoder, 441);
+                let n = reference.encode(&[0; SAMPLES_PER_FRAME], &mut buf)?;
+                assert_eq!(rx.try_recv()?, &buf[..n]);
+            }
+            output.on_mute(&mut encoder, 44_100);
+            assert!(rx.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_rekey_restarts_the_silence_clock() -> anyhow::Result<()> {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut output = VoiceOutput::new(tx, SAMPLE_RATE);
+        let mut encoder = OpusEncoder::new(SAMPLE_RATE, 1, OpusApp::Voip)?;
+        for _ in 0..2 {
+            output.send_frame(&mut encoder, &[5000; SAMPLES_PER_FRAME]);
+            rx.try_recv()?;
+            output.on_mute(&mut encoder, SAMPLES_PER_FRAME / 2);
+            assert!(rx.is_empty());
+        }
+        output.on_mute(&mut encoder, 5 * SAMPLES_PER_FRAME);
+        assert_eq!(rx.len(), 3);
+        Ok(())
+    }
 
     fn mix(muted: bool, pct: u32) -> PeerMix {
         PeerMix {
@@ -3699,10 +3846,32 @@ mod tests {
 
     const SLOT: std::time::Duration = std::time::Duration::from_millis(20);
 
+    fn voice_receiver() -> CallController {
+        let (mut ctrl, _cmd_tx, _event_rx) = CallController::new(None);
+        ctrl.state = CallState::InCall;
+        ctrl
+    }
+
+    #[test]
+    fn hangup_discards_queued_and_late_speech_before_reconnect() {
+        let mut ctrl = voice_receiver();
+        ctrl.handle_room_audio("alice".into(), Some(7), vec![1]);
+        ctrl.handle_stop_audio();
+        assert!(ctrl.peer_buffering_since.is_empty());
+        assert!(ctrl.room_peer_last_audio.is_empty());
+        ctrl.handle_room_audio("alice".into(), None, vec![2]);
+        ctrl.state = CallState::MicTest;
+        ctrl.handle_room_audio("alice".into(), Some(8), vec![3]);
+        assert!(ctrl.peer_jitter_queues.is_empty());
+        ctrl.state = CallState::Connecting;
+        ctrl.handle_room_audio("alice".into(), Some(7), vec![4]);
+        assert_eq!(ctrl.peer_jitter_queues["alice"], [vec![4]]);
+    }
+
     /// A controller with `peer` already playing: a full jitter buffer queued and
     /// played out. Returns it with the instant slots are counted from.
     fn playing_peer(peer: &str) -> (CallController, std::time::Instant) {
-        let (mut ctrl, _cmd_tx, _event_rx) = CallController::new(None);
+        let mut ctrl = voice_receiver();
         let t0 = std::time::Instant::now();
         for _ in 0..ctrl.jitter_depth {
             ctrl.handle_room_audio(peer.to_owned(), None, vec![0xF8]);
@@ -3720,7 +3889,7 @@ mod tests {
     /// real frames out of the jitter queue — garbled audio with no packet loss.
     #[test]
     fn multi_home_duplicate_frames_are_dropped() {
-        let (mut ctrl, _cmd_tx, _event_rx) = CallController::new(None);
+        let mut ctrl = voice_receiver();
         // Same frame delivered by four members, then the next frame.
         for _ in 0..4 {
             ctrl.handle_room_audio("alice".to_owned(), Some(7), vec![0xF8]);
@@ -3735,7 +3904,7 @@ mod tests {
     /// 1:1 audio takes this path and has no duplicates to suppress anyway.
     #[test]
     fn frames_without_a_seq_are_not_deduped() {
-        let (mut ctrl, _cmd_tx, _event_rx) = CallController::new(None);
+        let mut ctrl = voice_receiver();
         for _ in 0..3 {
             ctrl.handle_room_audio("alice".to_owned(), None, vec![0xF8]);
         }
@@ -3750,7 +3919,7 @@ mod tests {
     /// mistaken for a duplicate if it legitimately recurs after a wrap.
     #[test]
     fn the_seq_window_is_bounded() {
-        let (mut ctrl, _cmd_tx, _event_rx) = CallController::new(None);
+        let mut ctrl = voice_receiver();
         for seq in 0..(ROOM_AUDIO_SEQ_WINDOW as u64 + 10) {
             ctrl.handle_room_audio("alice".to_owned(), Some(seq), vec![0xF8]);
         }
@@ -3760,6 +3929,47 @@ mod tests {
             ctrl.room_audio_dupes, 0,
             "distinct seqs are never duplicates"
         );
+    }
+
+    #[test]
+    fn voice_concealment_fades_smoothly_and_real_audio_resumes_at_full_gain() {
+        for amplitude in [i16::MAX, i16::MIN] {
+            let mut previous = amplitude.unsigned_abs();
+            for slot in 1..=7 {
+                let mut pcm = [amplitude; SAMPLES_PER_FRAME];
+                fade_voice_concealment(&mut pcm, slot);
+                if slot <= 2 {
+                    assert_eq!(pcm, [amplitude; SAMPLES_PER_FRAME]);
+                }
+                for sample in pcm {
+                    let level = sample.unsigned_abs();
+                    assert!(level <= previous && previous - level <= 12);
+                    previous = level;
+                }
+                if slot >= 5 {
+                    assert_eq!(previous, 0);
+                }
+            }
+            let mut resumed = [amplitude; SAMPLES_PER_FRAME];
+            fade_voice_concealment(&mut resumed, 0);
+            assert_eq!(resumed, [amplitude; SAMPLES_PER_FRAME]);
+        }
+    }
+
+    #[test]
+    fn short_voice_burst_plays_by_prebuffer_deadline_and_expires() {
+        for seq in [None, Some(1)] {
+            let mut ctrl = voice_receiver();
+            ctrl.jitter_depth = 8;
+            ctrl.handle_room_audio("alice".to_owned(), seq, vec![1]);
+            let start = ctrl.room_peer_last_audio["alice"];
+            assert!(ctrl.advance_voice_queues(start + SLOT * 7).0.is_empty());
+            let (frames, _) = ctrl.advance_voice_queues(start + SLOT * 8);
+            assert_eq!(frames, vec![("alice".to_owned(), Some(vec![1]))]);
+            let (_, expired) = ctrl.advance_voice_queues(start + SLOT * 31);
+            assert_eq!(expired, ["alice"]);
+            assert!(!ctrl.peer_jitter_queues.contains_key("alice"));
+        }
     }
 
     /// The bug this accounting exists for. A speaker releasing push-to-talk

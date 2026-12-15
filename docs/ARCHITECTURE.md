@@ -378,7 +378,18 @@ Sources: [group_key.rs](../rust/doubleslash-client/src/group_key.rs),
 
 Voice flows through CPAL input, gain/noise/VAD and optional experimental AEC,
 Opus encode, direct/room transport, per-sender jitter/decoder state and speaker
-mixing. Push-to-talk/device controls depend on the client. Android uses Oboe and
+mixing. On push-to-talk release or manual mute, capture discards partial mic
+audio immediately. After transmitting voice, the same encoder sends up to
+three 20 ms frames of synthetic silence at the input clock rate so packet-loss
+concealment fades from silence. Resuming speech interrupts this tail.
+Receivers start voice playout when the jitter buffer fills or its target
+duration elapses from the first packet, so short replies can play on their
+own. If the queue runs dry, listeners keep the first 40 ms of Opus concealment
+at full gain and fade it to zero over the next 60 ms. The decoder continues
+advancing until timeout. This fade applies only to voice. Hangup clears
+queued voice and duplicate tracking. Idle and mic-test sessions discard
+incoming voice frames.
+Push-to-talk/device controls depend on the client. Android uses Oboe and
 platform audio routing. Explicitly started capture can continue while backgrounded;
 ending the call/share stops it, while settings preview/test has its own lifecycle.
 
