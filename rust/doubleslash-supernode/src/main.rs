@@ -623,6 +623,37 @@ impl SupernodeState {
         self.deliver_video_state(room_id, &sender, raw);
     }
 
+    /// Deliver a keyframe request replicated from another cluster member.
+    ///
+    /// The viewer joined a different node from the sender, so this node must
+    /// not require the requester to be a local member. It delivers only when
+    /// the named sender is in this node's copy of the room, and it does not
+    /// re-replicate. Deduped by `message_id`.
+    fn deliver_replicated_keyframe_request(&self, room_id: &str, message_id: &str, raw: &str) {
+        if !self.replication_seen.write().insert_new(message_id) {
+            return;
+        }
+        let Ok(msg) = SignalingMessage::from_json(raw) else {
+            return;
+        };
+        let Some(target) = msg.payload.get("target_peer").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if target.is_empty() {
+            return;
+        }
+        let Some(ref sfu) = self.sfu else {
+            return;
+        };
+        let recipients = sfu.read().get_chat_recipients(room_id);
+        for peer in &recipients {
+            if is_room_frame_author(peer, target) {
+                self.signaling.send_to_peer(peer, raw);
+                return;
+            }
+        }
+    }
+
     /// Deliver a room-video datagram replicated from another cluster member.
     /// Deduped by `message_id`; never re-replicated. The bytes stay a relay
     /// datagram on `room.video.sfu`. A malformed envelope is dropped after the
@@ -641,7 +672,9 @@ impl SupernodeState {
     }
 
     /// Route an inbound cluster `Replicate` frame to chat, audio, video-state,
-    /// or room-video delivery based on the wire `type` of the opaque envelope.
+    /// keyframe-request, or room-video delivery based on the wire `type` of
+    /// the opaque envelope. A keyframe request must match before the chat
+    /// fallback, or a sibling would post it into the room.
     fn deliver_replicated_room_frame(&self, room_id: &str, message_id: &str, raw: &str) {
         // Game sessions share this channel under a `game:` prefix that a room
         // id can never carry, so the key alone says which delivery path a
@@ -654,6 +687,9 @@ impl SupernodeState {
             ReplicatedKind::Audio => self.deliver_replicated_audio(room_id, message_id, raw),
             ReplicatedKind::VideoState => {
                 self.deliver_replicated_video_state(room_id, message_id, raw);
+            }
+            ReplicatedKind::KeyframeRequest => {
+                self.deliver_replicated_keyframe_request(room_id, message_id, raw);
             }
             ReplicatedKind::RoomVideo => {
                 self.deliver_replicated_room_video(room_id, message_id, raw);
@@ -2246,6 +2282,20 @@ fn video_state_replication_id(msg: &SignalingMessage) -> String {
     format!("v:{}:{}:{active}", msg.sender, msg.timestamp)
 }
 
+/// Stable id for a replicated keyframe request. Prefixed apart from video
+/// state so the two cannot collapse into one delivery.
+fn keyframe_request_replication_id(msg: &SignalingMessage) -> String {
+    if let Some(sig) = msg.signature.as_deref().filter(|s| !s.is_empty()) {
+        return format!("k:{sig}");
+    }
+    let target = msg
+        .payload
+        .get("target_peer")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    format!("k:{}:{}:{target}", msg.sender, msg.timestamp)
+}
+
 /// Which delivery path a cluster-replicated room frame takes, read off the
 /// opaque envelope's wire `type`. Anything unrecognised is chat, which is
 /// what every replicated frame was before audio and video state joined it.
@@ -2256,6 +2306,7 @@ fn video_state_replication_id(msg: &SignalingMessage) -> String {
 enum ReplicatedKind {
     Audio,
     VideoState,
+    KeyframeRequest,
     RoomVideo,
     Chat,
 }
@@ -2268,6 +2319,7 @@ impl ReplicatedKind {
         match wire_type.as_deref() {
             Some("sfu_audio") => Self::Audio,
             Some("sfu_video_state") => Self::VideoState,
+            Some("sfu_video_keyframe_request") => Self::KeyframeRequest,
             Some("room_video_datagram") => Self::RoomVideo,
             _ => Self::Chat,
         }
@@ -3581,6 +3633,12 @@ impl SupernodeHandler {
     /// Unlike video state this is point-to-point: only the sender whose stream
     /// cannot be decoded needs to act, and broadcasting it would make every
     /// camera in the room emit a keyframe at once.
+    ///
+    /// The sender is often voiced on a different cluster member than the
+    /// viewer. Room video still arrives here, because fragments are replicated,
+    /// but a request that only searches this node's roster never reaches the
+    /// encoder. Replicate the signed request; the node that has the sender
+    /// delivers it and does not replicate it again.
     fn handle_sfu_video_keyframe_request(&self, msg: &SignalingMessage, raw: &str) {
         let Some(ref sfu) = self.state.sfu else {
             return;
@@ -3600,13 +3658,18 @@ impl SupernodeHandler {
             return;
         }
         // Only deliver to a peer that is actually in the room, so this cannot
-        // be used to poke arbitrary peers.
+        // be used to poke arbitrary peers. Keep going after a local hit: the
+        // sender may also be attached to a sibling, and the client's replay
+        // guard drops the second copy.
         let recipients = sfu.read().get_chat_recipients(room_id);
         for peer in &recipients {
             if is_room_frame_author(peer, target) {
                 self.state.signaling.send_to_peer(peer, raw);
-                return;
+                break;
             }
+        }
+        if let Some(link) = self.state.cluster_link.read().clone() {
+            link.replicate(room_id, &keyframe_request_replication_id(msg), raw);
         }
     }
 
@@ -5762,10 +5825,15 @@ mod cluster_audio_replication_tests {
     fn replicated_frame_type_detection() {
         let audio = r#"{"type":"sfu_audio","sender":"x","payload":{}}"#;
         let video = r#"{"type":"sfu_video_state","sender":"x","payload":{}}"#;
+        let keyframe = r#"{"type":"sfu_video_keyframe_request","sender":"x","payload":{}}"#;
         let room_video = r#"{"type":"room_video_datagram","sender":"x","payload_b64":"AQ=="}"#;
         let chat = r#"{"type":"sfu_chat","sender":"x","payload":{}}"#;
         assert_eq!(ReplicatedKind::of(audio), ReplicatedKind::Audio);
         assert_eq!(ReplicatedKind::of(video), ReplicatedKind::VideoState);
+        assert_eq!(
+            ReplicatedKind::of(keyframe),
+            ReplicatedKind::KeyframeRequest
+        );
         assert_eq!(ReplicatedKind::of(room_video), ReplicatedKind::RoomVideo);
         assert_eq!(ReplicatedKind::of(chat), ReplicatedKind::Chat);
         assert_eq!(ReplicatedKind::of("not-json"), ReplicatedKind::Chat);
@@ -5810,6 +5878,42 @@ mod cluster_audio_replication_tests {
         assert_eq!(
             ReplicatedKind::of(&msg.to_json()),
             ReplicatedKind::VideoState
+        );
+    }
+
+    /// The signed request the client sends must classify as a keyframe
+    /// request. Falling through to chat would post it into the room.
+    #[test]
+    fn keyframe_request_wire_name_matches_the_router() {
+        let msg = SignalingMessage::new(
+            MessageType::SfuVideoKeyframeRequest,
+            "viewerPub=",
+            serde_json::json!({"room_id": "r1", "target_peer": "senderPub="}),
+        );
+        assert_eq!(
+            ReplicatedKind::of(&msg.to_json()),
+            ReplicatedKind::KeyframeRequest
+        );
+    }
+
+    #[test]
+    fn keyframe_request_replication_id_is_per_signed_message() {
+        let mut first = SignalingMessage::new(
+            MessageType::SfuVideoKeyframeRequest,
+            "viewerPub=",
+            serde_json::json!({"room_id": "r1", "target_peer": "senderPub="}),
+        );
+        let mut replay = first.clone();
+        first.signature = Some("sig1".into());
+        replay.signature = Some("sig2".into());
+        assert_eq!(keyframe_request_replication_id(&first), "k:sig1");
+        assert_ne!(
+            keyframe_request_replication_id(&first),
+            keyframe_request_replication_id(&replay)
+        );
+        assert_ne!(
+            keyframe_request_replication_id(&first),
+            video_state_replication_id(&first)
         );
     }
 
