@@ -133,6 +133,7 @@ import com.doubleslash.client.progressCaption
 import com.doubleslash.client.SavedFile
 import com.doubleslash.client.SupernodeInfo
 import com.doubleslash.client.HomeTab
+import com.doubleslash.client.SettingsSection
 import com.doubleslash.client.PeerLink
 import com.doubleslash.client.PeerRoute
 import com.doubleslash.client.peerLink
@@ -271,8 +272,14 @@ fun AppRoot(viewModel: AppViewModel) {
                     onBack = viewModel::closePortal,
                 )
 
-                Screen.Settings -> SettingsScreen(
+                is Screen.Settings -> SettingsScreen(
                     state = state,
+                    initialSection = screen.section,
+                    onOpenAudio = { viewModel.openSettings(SettingsSection.AUDIO) },
+                    onSelectTab = {
+                        viewModel.selectTab(it)
+                        viewModel.closeSettings()
+                    },
                     onBack = viewModel::closeSettings,
                     onSetHandle = viewModel::setHandle,
                     onSetFrontCamera = viewModel::setFrontCamera,
@@ -921,9 +928,9 @@ private fun HomeScreen(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClickLabel = "Open settings",
+                            onClickLabel = "About",
                             role = Role.Button,
-                            onClick = viewModel::openSettings,
+                            onClick = { viewModel.openSettings(SettingsSection.ABOUT) },
                         )
                         .semantics { contentDescription = "DoubleSlash" },
                     contentAlignment = Alignment.Center,
@@ -940,17 +947,18 @@ private fun HomeScreen(
             // bar at the bottom any more.
             title = {
                 ListToggle(
-                    rooms = state.tab == HomeTab.ROOMS,
-                    onSelect = { rooms ->
-                        viewModel.selectTab(if (rooms) HomeTab.ROOMS else HomeTab.PEERS)
+                    currentIndex = if (state.tab == HomeTab.ROOMS) 2 else 1,
+                    onSelect = { index ->
+                        if (index == 0) viewModel.openSettings(SettingsSection.AUDIO)
+                        else viewModel.selectTab(if (index == 2) HomeTab.ROOMS else HomeTab.PEERS)
                     },
                 )
             },
             actions = {
                 // Your avatar opens Settings on Identity, as the desktop's
-                // title-bar avatar does. The logo does the same.
+                // title-bar avatar does.
                 SquareIconButton(
-                    onClick = viewModel::openSettings,
+                    onClick = { viewModel.openSettings() },
                     modifier = Modifier.semantics { contentDescription = "Your identity" },
                 ) {
                     val me = state.avatars[state.identity.peerId]
@@ -2816,6 +2824,9 @@ private fun PortalScreen(
 @Composable
 private fun SettingsScreen(
     state: AppState,
+    initialSection: SettingsSection,
+    onOpenAudio: () -> Unit,
+    onSelectTab: (HomeTab) -> Unit,
     onBack: () -> Unit,
     onSetHandle: (String) -> Unit,
     onSetFrontCamera: (Boolean) -> Unit,
@@ -2854,7 +2865,12 @@ private fun SettingsScreen(
     val scope = rememberCoroutineScope()
     // Where each section starts in the scrolling column, for the chips.
     val anchors = remember { mutableStateMapOf<String, Int>() }
-    val sections = listOf("Identity", "Voice", "Text", "Date", "Appearance", "Network", "Privacy", "About")
+    val sections = listOf("Identity", "Audio", "Text", "Date", "Appearance", "Network", "Privacy", "About")
+
+    LaunchedEffect(initialSection) {
+        val position = snapshotFlow { anchors[initialSection.title] }.first { it != null }
+        scroll.scrollTo(requireNotNull(position))
+    }
 
     @Composable
     fun SectionTitle(name: String) {
@@ -2870,7 +2886,16 @@ private fun SettingsScreen(
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
             windowInsets = WindowInsets(0, 0, 0, 0),
-            title = { Text("Settings") },
+            title = {
+                ListToggle(currentIndex = 0, onSelect = { index ->
+                    if (index == 0) {
+                        onOpenAudio()
+                        scope.launch { scroll.animateScrollTo(anchors["Audio"] ?: 0) }
+                    } else {
+                        onSelectTab(if (index == 2) HomeTab.ROOMS else HomeTab.PEERS)
+                    }
+                })
+            },
             navigationIcon = {
                 SquareIconButton(onClick = onBack) {
                     Icon(painterResource(R.drawable.ds_arrow_back), contentDescription = "Back", modifier = Modifier.size(22.dp))
@@ -2878,8 +2903,7 @@ private fun SettingsScreen(
             },
         )
 
-        // The desktop's settings sections, a tap away. The logo and the avatar
-        // open this screen at Identity; every other section is one chip along.
+        // The desktop's settings sections, a tap away.
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
@@ -2988,7 +3012,7 @@ private fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
 
             // ── Voice ─────────────────────────────────────────────────────
-            SectionTitle("Voice")
+            SectionTitle("Audio")
             SettingSwitch(
                 title = "Front camera",
                 subtitle = if (state.prefs.frontCamera) {

@@ -91,6 +91,35 @@ Item {
     onCurrentTabChanged: if (currentTab !== tabAudio) root.stopAudioTests()
     Component.onDestruction: root.stopAudioTests()
 
+    /// Discard unsaved settings: reload the saved file and re-apply what the
+    /// controls push to the backend themselves. Settings the window or the
+    /// cards follow through change signals update on their own.
+    function revertToSaved() {
+        if (!root.settings) return
+        var s = root.settings
+        var videoBefore = [s.video_input_device, s.video_quality, s.video_overlays_json,
+                           s.videoEncoderJson()].join("\n")
+        s.load()
+        var inputIndex = inputDeviceCombo.find(s.audio_input_device)
+        inputDeviceCombo.currentIndex = inputIndex >= 0 ? inputIndex : 0
+        var outputIndex = outputDeviceCombo.find(s.audio_output_device)
+        outputDeviceCombo.currentIndex = outputIndex >= 0 ? outputIndex : 0
+        if (!backend) return
+        backend.setNoiseStrength(s.noise_strength)
+        backend.setVoiceBitrate(s.voice_bitrate)
+        backend.setDecoderComplexity(s.decoder_complexity)
+        backend.setJitterDepth(s.jitter_buffer_depth)
+        backend.setInputVolume(s.input_volume)
+        backend.setOutputVolume(s.output_volume)
+        backend.setAudioDevices(s.audio_input_device, s.audio_output_device)
+        backend.setVideoAdaptiveBitrate(s.video_adaptive_bitrate)
+        backend.applyPeerAudioPrefs(s.peer_audio_prefs_json)
+        var videoAfter = [s.video_input_device, s.video_quality, s.video_overlays_json,
+                          s.videoEncoderJson()].join("\n")
+        if (videoAfter !== videoBefore)
+            cameraCard.applyCameraSettings()
+    }
+
     function pttKeyName(event) {
         switch (event.key) {
             case Qt.Key_Space: return "space"

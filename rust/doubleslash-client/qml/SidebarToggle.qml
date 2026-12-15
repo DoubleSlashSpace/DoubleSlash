@@ -1,12 +1,12 @@
-// SidebarToggle.qml — Peers | Rooms, beside the D:// logo in the title bar.
+// SidebarToggle.qml — Settings | Peers | Rooms, beside the D:// logo.
 //
-// The one switch between the two lists, at the top on every platform: the
+// Navigation between Settings and the two lists, at the top on every platform: the
 // phone's app bar carries the same control in the same place, so neither
 // client has a tab bar of its own at the bottom.
 //
 // Drawn as an elongated hexagon rather than a pill: the UI is angular
 // throughout. Each segment's highlight is pointed on its outer end and flat
-// where the two segments meet.
+// where the segments meet.
 
 import QtQuick
 import QtQuick.Controls
@@ -16,13 +16,15 @@ import DoubleSlash.Client 1.0
 Item {
     id: root
 
-    /// 0 = Peers, 1 = Rooms.
-    property int currentIndex: 0
-    /// Draw no segment as selected, e.g. while Settings covers the lists.
-    property bool dimmed: false
+    /// 0 = Settings, 1 = Peers, 2 = Rooms.
+    property int currentIndex: 1
+    /// Settings has unsaved changes: the gear becomes Save until they are saved.
+    property bool saveMode: false
     signal activated(int index)
+    signal saveRequested()
 
     readonly property var segments: [
+        { label: qsTr("Settings"), icon: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/gear.svg"), iconOnly: true },
         { label: qsTr("Peers"), icon: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/peers.svg") },
         { label: qsTr("Rooms"), icon: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/headphone.svg") }
     ]
@@ -101,7 +103,10 @@ Item {
                 id: segment
                 required property int index
                 required property var modelData
-                readonly property bool selected: !root.dimmed && root.currentIndex === index
+                objectName: "headerTab" + index
+                readonly property bool selected: root.currentIndex === index
+                readonly property bool saving: index === 0 && root.saveMode
+                readonly property string label: saving ? qsTr("Save settings") : modelData.label
                 readonly property bool first: index === 0
                 readonly property bool last: index === root.segments.length - 1
                 readonly property real depth: root.pointDepth(height)
@@ -114,7 +119,8 @@ Item {
                     anchors.fill: parent
                     pointLeft: segment.first
                     pointRight: segment.last
-                    fillColor: segment.selected ? Theme.accent
+                    fillColor: segment.saving ? Theme.danger
+                        : segment.selected ? Theme.accent
                         : (segmentHover.hovered ? Theme.bg3 : "transparent")
                 }
 
@@ -128,13 +134,16 @@ Item {
 
                     Glyph {
                         anchors.verticalCenter: parent.verticalCenter
-                        source: Icons.resolve(segment.modelData.icon)
-                        color: segment.selected ? Theme.textInv : Theme.text
+                        source: segment.saving
+                            ? Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/save.svg")
+                            : Icons.resolve(segment.modelData.icon)
+                        color: segment.selected || segment.saving ? Theme.textInv : Theme.text
                         sourceSize.width: Theme.iconPx(16); sourceSize.height: Theme.iconPx(16)
                         width: Theme.iconPx(16); height: Theme.iconPx(16)
-                        opacity: segment.selected ? 1.0 : 0.75
+                        opacity: segment.selected || segment.saving ? 1.0 : 0.75
                     }
                     Text {
+                        visible: !segment.modelData.iconOnly
                         anchors.verticalCenter: parent.verticalCenter
                         text: segment.modelData.label
                         color: segment.selected ? Theme.textInv : Theme.text
@@ -144,11 +153,16 @@ Item {
                 }
 
                 HoverHandler { id: segmentHover; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: root.activated(segment.index) }
+                TapHandler {
+                    onTapped: segment.saving ? root.saveRequested() : root.activated(segment.index)
+                }
 
-                Accessible.role: Accessible.PageTab
-                Accessible.name: segment.modelData.label
-                Accessible.checked: segment.selected
+                Accessible.role: segment.saving ? Accessible.Button : Accessible.PageTab
+                Accessible.name: segment.label
+                Accessible.checked: segment.selected && !segment.saving
+                ToolTip.text: segment.label
+                ToolTip.visible: segmentHover.hovered
+                ToolTip.delay: Theme.animSlow
             }
         }
     }

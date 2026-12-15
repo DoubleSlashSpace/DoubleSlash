@@ -7,13 +7,8 @@ Rectangle {
     id: root
 
     property int currentIndex: 0
-    /// Whether the live settings differ from the file. Drives the Save button's
-    /// colour and whether it is clickable at all.
-    property bool dirty: false
     signal sectionActivated(int index)
-    signal saveRequested()
-    /// Leave Settings for the page it was opened from. The title-bar logo and
-    /// avatar are the way in; there is no Chat/Settings switch to toggle back.
+    /// Leave Settings. MainWindow asks first when there are unsaved settings.
     signal backRequested()
 
     Layout.preferredWidth: Theme.sidebarWidth
@@ -142,40 +137,6 @@ Rectangle {
 
                 Accessible.role: Accessible.Button
                 Accessible.name: model.label
-            }
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            height: 1
-            color: Theme.bg3
-        }
-
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: Math.max(Theme.touchTarget, Theme.barActionSize)
-            color: Theme.bg0
-
-            IconButton {
-                anchors.centerIn: parent
-                // Red only while there is something to save, and unclickable
-                // once there is not. The tooltip says which of the two it is.
-                icon.source: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/save.svg")
-                icon.width: Theme.iconPx(18)
-                icon.height: Theme.iconPx(18)
-                icon.color: !enabled ? Theme.muted : Theme.danger
-                tileColor: root.dirty ? Theme.semanticTint(Theme.danger, 0.18) : "transparent"
-                tileBorder: root.dirty ? Theme.danger : "transparent"
-                enabled: root.dirty
-                display: AbstractButton.IconOnly
-                Accessible.name: root.dirty ? "Save Settings" : "Settings Saved"
-                Accessible.description: root.dirty
-                    ? "There are unsaved settings"
-                    : "All settings are saved"
-                ToolTip.text: Accessible.name
-                ToolTip.visible: hovered || visualFocus
-                ToolTip.delay: 300
-                onClicked: root.saveRequested()
             }
         }
     }

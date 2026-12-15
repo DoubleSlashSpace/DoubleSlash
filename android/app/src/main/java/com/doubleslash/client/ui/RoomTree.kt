@@ -2031,13 +2031,13 @@ internal fun hexagonShape(pointLeft: Boolean, pointRight: Boolean): Shape = Gene
 }
 
 /**
- * Peers | Rooms, beside the logo in the top bar.
+ * Settings | Peers | Rooms, beside the logo in the top bar.
  *
  * The desktop's title-bar toggle on the phone: the one switch between the two
  * lists, in the same place on both, so neither has a tab bar at the bottom.
  */
 @Composable
-internal fun ListToggle(rooms: Boolean, onSelect: (rooms: Boolean) -> Unit) {
+internal fun ListToggle(currentIndex: Int, onSelect: (Int) -> Unit) {
     val ds = LocalDsColors.current
     val segmentHeight = 36.dp
     // How far a pointed end reaches in, so the label clears it.
@@ -2049,35 +2049,40 @@ internal fun ListToggle(rooms: Boolean, onSelect: (rooms: Boolean) -> Unit) {
             .padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        listOf(false to "Peers", true to "Rooms").forEach { (isRooms, label) ->
-            val selected = rooms == isRooms
-            // Pointed on its outer end, flat where the two segments meet.
-            val shape = hexagonShape(pointLeft = !isRooms, pointRight = isRooms)
+        listOf("Settings", "Peers", "Rooms").forEachIndexed { index, label ->
+            val selected = currentIndex == index
+            val shape = hexagonShape(pointLeft = index == 0, pointRight = index == 2)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .height(segmentHeight)
                     .background(if (selected) ds.accent else Color.Transparent, shape)
-                    .clickable { onSelect(isRooms) }
+                    .clickable { onSelect(index) }
                     .padding(
-                        start = 12.dp + if (isRooms) 0.dp else depth,
-                        end = 12.dp + if (isRooms) depth else 0.dp,
+                        start = 12.dp + if (index == 0) depth else 0.dp,
+                        end = 12.dp + if (index == 2) depth else 0.dp,
                     )
                     .semantics { contentDescription = if (selected) "$label, selected" else label },
             ) {
                 Icon(
-                    painterResource(if (isRooms) R.drawable.ds_headphone else R.drawable.ds_peers),
+                    painterResource(when (index) {
+                        0 -> R.drawable.ds_gear
+                        1 -> R.drawable.ds_peers
+                        else -> R.drawable.ds_headphone
+                    }),
                     contentDescription = null,
                     tint = if (selected) ds.textInv else ds.text,
                     modifier = Modifier.size(16.dp),
                 )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    label,
-                    color = if (selected) ds.textInv else ds.text,
-                    fontSize = 14.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                )
+                if (index != 0) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        label,
+                        color = if (selected) ds.textInv else ds.text,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    )
+                }
             }
         }
     }

@@ -585,10 +585,18 @@ ApplicationWindow {
             navIndex = root.lastContentNav
     }
 
-    /// Settings › Identity. The title-bar logo and the avatar both use this.
-    function openSettings() {
+    /// Settings' Back button: asks to save or revert unsaved settings first.
+    function requestLeaveSettings() {
+        settingsModel.refreshDirty()
+        if (settingsModel.dirty)
+            unsavedSettingsDialog.open()
+        else
+            root.leaveSettings()
+    }
+
+    function openSettings(tab = settingsPage.tabIdentity) {
+        settingsTab = tab
         navIndex = 2
-        settingsTab = settingsPage.tabIdentity
     }
 
     /// The voice room as "Parent › Room", from the sidebar's own room list.
@@ -1043,7 +1051,7 @@ ApplicationWindow {
         }
         appWindow: root
 
-        // The D:// mark opens Settings › Identity. The hit area is the bar
+        // The D:// mark opens Settings › About. The hit area is the bar
         // height so the mark itself can stay its drawn size.
         Item {
             id: logoButton
@@ -1051,8 +1059,8 @@ ApplicationWindow {
             Layout.preferredHeight: Theme.titleBarHeight
             Layout.alignment: Qt.AlignVCenter
             Accessible.role: Accessible.Button
-            Accessible.name: qsTr("Settings")
-            Accessible.onPressAction: root.openSettings()
+            Accessible.name: qsTr("About")
+            Accessible.onPressAction: root.openSettings(settingsPage.tabAbout)
 
             Image {
                 id: logoImage
@@ -1064,28 +1072,32 @@ ApplicationWindow {
             }
 
             HoverHandler { id: logoHover }
-            ToolTip.text: qsTr("Settings")
+            ToolTip.text: qsTr("About")
             ToolTip.visible: logoHover.hovered
             ToolTip.delay: Theme.animSlow
 
             MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.openSettings()
+                onClicked: root.openSettings(settingsPage.tabAbout)
             }
         }
 
-        // Peers | Rooms — the one switch between the two lists, where the
-        // phone has it too. Picking either also leaves Settings.
+        // Settings | Peers | Rooms, shared with the phone's header.
         SidebarToggle {
             id: sidebarToggle
             Layout.alignment: Qt.AlignVCenter
             Layout.leftMargin: Theme.spacingSm
-            currentIndex: root.sidebarTab
-            dimmed: navIndex === 2
+            currentIndex: navIndex === 2 ? 0 : root.sidebarTab + 1
+            saveMode: navIndex === 2 && settingsModel.dirty
+            onSaveRequested: settingsModel.save()
             onActivated: (index) => {
-                root.sidebarTab = index
-                root.leaveSettings()
+                if (index === 0) {
+                    root.openSettings(settingsPage.tabAudio)
+                } else {
+                    root.sidebarTab = index - 1
+                    root.leaveSettings()
+                }
             }
         }
 
@@ -2690,6 +2702,96 @@ ApplicationWindow {
         includeHidden: root.showHiddenRooms
     }
 
+    // Settings' Back button with unsaved settings. Cancel stays in Settings.
+    Dialog {
+        id: unsavedSettingsDialog
+        title: qsTr("Save settings?")
+        modal: true
+        anchors.centerIn: parent
+        closePolicy: Dialog.CloseOnEscape
+        width: 420
+        padding: Theme.spacingXl
+        z: 100
+        implicitHeight: unsavedHeader.height + unsavedBody.implicitHeight
+                        + unsavedFooter.implicitHeight + topPadding + bottomPadding
+
+        background: Rectangle {
+            color: Theme.bg1
+            radius: 0
+            border.color: Theme.bg3
+            border.width: 1
+        }
+
+        header: Rectangle {
+            id: unsavedHeader
+            color: Theme.bg0
+            implicitHeight: Math.max(48, unsavedTitle.implicitHeight + Theme.spacingMd * 2)
+            Text {
+                id: unsavedTitle
+                anchors.centerIn: parent
+                text: unsavedSettingsDialog.title
+                color: Theme.text
+                font.pixelSize: Theme.fontSizeBody
+                font.bold: true
+            }
+        }
+
+        contentItem: Item {
+            implicitWidth: unsavedSettingsDialog.availableWidth
+            implicitHeight: unsavedBody.implicitHeight
+
+            Text {
+                id: unsavedBody
+                width: parent.width
+                text: qsTr("You have unsaved settings. Save them, or revert to the settings you last saved?")
+                wrapMode: Text.WordWrap
+                color: Theme.text
+                font.pixelSize: Theme.fontSizeBody
+            }
+        }
+
+        footer: Rectangle {
+            id: unsavedFooter
+            color: Theme.bg0
+            implicitHeight: Theme.controlHeight + Theme.spacingMd * 2
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: Theme.spacingXl
+                anchors.rightMargin: Theme.spacingXl
+                anchors.topMargin: Theme.spacingMd
+                anchors.bottomMargin: Theme.spacingMd
+                spacing: Theme.spacingMd
+
+                Item { Layout.fillWidth: true }
+
+                StyledButton {
+                    text: qsTr("Cancel")
+                    onClicked: unsavedSettingsDialog.close()
+                }
+
+                StyledButton {
+                    text: qsTr("Revert")
+                    danger: true
+                    onClicked: {
+                        unsavedSettingsDialog.close()
+                        settingsPage.revertToSaved()
+                        root.leaveSettings()
+                    }
+                }
+
+                StyledButton {
+                    text: qsTr("Save")
+                    primary: true
+                    onClicked: {
+                        unsavedSettingsDialog.close()
+                        settingsModel.save()
+                        root.leaveSettings()
+                    }
+                }
+            }
+        }
+    }
+
     // ── Topbar removed: logo + invite field now live inside the TitleBar ─
 
     // ── Invite URL popup — shown after "New Invite" ───────────────────────
@@ -4147,10 +4249,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 currentIndex: settingsTab
-                dirty: settingsModel ? settingsModel.dirty : false
                 onSectionActivated: (index) => settingsTab = index
-                onBackRequested: root.leaveSettings()
-                onSaveRequested: if (settingsModel) settingsModel.save()
+                onBackRequested: root.requestLeaveSettings()
 
                 // Polled rather than pushed: settings are written from around a
                 // hundred places, most of which save immediately and some of
@@ -4158,7 +4258,8 @@ ApplicationWindow {
                 // the first time one was added. The model compares itself with
                 // what is on disk instead, which cannot drift.
                 //
-                // Only while Settings is on screen — this is for the button.
+                // Only while Settings is on screen — this drives the title-bar
+                // Save button and the Back prompt.
                 Timer {
                     interval: 300
                     repeat: true

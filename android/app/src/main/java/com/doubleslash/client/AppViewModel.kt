@@ -52,18 +52,22 @@ sealed interface Screen {
     data object Home : Screen
     data class Chat(val peer: Peer) : Screen
     data class RoomChat(val room: Room) : Screen
-    data object Settings : Screen
+    data class Settings(val section: SettingsSection = SettingsSection.IDENTITY) : Screen
     /** A supernode's in-app portal, rendered in a WebView. */
     data class Portal(
         val supernodeId: String,
         val label: String,
         /** Where closing it goes: Settings, or the Rooms list it was opened from. */
-        val back: Screen = Settings,
+        val back: Screen = Settings(),
     ) : Screen
 }
 
 /** Which list the home screen is showing. */
 enum class HomeTab { PEERS, ROOMS }
+
+enum class SettingsSection(val title: String) {
+    IDENTITY("Identity"), AUDIO("Audio"), ABOUT("About")
+}
 
 /** Phase of a direct call. */
 enum class CallPhase { INCOMING, OUTGOING, ACTIVE }
@@ -1050,8 +1054,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ── Settings ──────────────────────────────────────────────────────────
 
-    fun openSettings() {
-        _state.update { it.copy(screen = Screen.Settings) }
+    fun openSettings(section: SettingsSection = SettingsSection.IDENTITY) {
+        _state.update { it.copy(screen = Screen.Settings(section)) }
         refreshSupernodes()
     }
 
@@ -1076,7 +1080,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun closePortal() {
         val portal = _state.value.screen as? Screen.Portal
-        _state.update { it.copy(screen = portal?.back ?: Screen.Settings) }
+        _state.update { it.copy(screen = portal?.back ?: Screen.Settings()) }
         portal?.let { open ->
             viewModelScope.launch {
                 core.command("portal.close") { put("supernode_id", open.supernodeId) }
