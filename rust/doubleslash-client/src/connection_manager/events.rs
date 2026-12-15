@@ -514,6 +514,9 @@ pub enum ConnectionCommand {
         /// `xfer-{transfer_id}` and later found again to revoke the offer.
         transfer_id: String,
         purpose: String,
+        /// How long a new download of this offer can still be started, in
+        /// seconds. The sharing client chose this when the share was queued.
+        offer_ttl_secs: f64,
     },
     /// Block a stored peer or an untrusted room member by public identity.
     BlockPeer {
@@ -598,6 +601,9 @@ pub enum ConnectionCommand {
         /// `xfer-{transfer_id}` and later found again to revoke the offer.
         transfer_id: String,
         purpose: String,
+        /// How long a new download of this offer can still be started, in
+        /// seconds. The sharing client chose this when the share was queued.
+        offer_ttl_secs: f64,
     },
     /// Accept an inbound file offer.
     AcceptFile {

@@ -45,6 +45,10 @@ pub struct OllamaAssistantSettings {
     pub file_sharing_enabled: bool,
     /// Folder whose files the assistant may send (empty = attachments only).
     pub share_folder: String,
+    /// Advertisement window for files the assistant shares, in seconds.
+    /// Read from `file_offer_ttl_secs` in settings.json. The saved value, so
+    /// an unsaved settings change is not what a tool send uses.
+    pub offer_ttl_secs: f64,
 }
 
 impl OllamaAssistantSettings {
@@ -68,6 +72,7 @@ impl Default for OllamaAssistantSettings {
             stt_model: String::new(),
             file_sharing_enabled: false,
             share_folder: String::new(),
+            offer_ttl_secs: crate::file_transfer::OFFER_TTL_SECS,
         }
     }
 }
@@ -141,6 +146,11 @@ pub fn read_assistant_settings() -> OllamaAssistantSettings {
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_owned(),
+        offer_ttl_secs: v
+            .get("file_offer_ttl_secs")
+            .and_then(|x| x.as_i64().map(|n| n as f64).or_else(|| x.as_f64()))
+            .map(crate::file_transfer::clamp_offer_ttl_secs)
+            .unwrap_or(crate::file_transfer::OFFER_TTL_SECS),
     }
 }
 

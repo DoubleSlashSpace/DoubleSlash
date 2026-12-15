@@ -302,6 +302,7 @@ These are selected **desktop** defaults from [SettingsModel](rust/doubleslash-cl
 | `font_scale_percent` | `0` | Text size adjustment, −50 to +200. 0 is the designed size. Not part of `theme` or `skin_json`. The phone stores the same range |
 | `icon_scale_percent` | `0` | Icon size adjustment, −50 to +200. 0 is the designed size. Not part of `theme`, `skin_json`, or the icon pack. The phone keeps its own icon sizes |
 | `time_format` | `ampm` | Chat date and time, using this device's clock. `ampm` is 12-hour with AM/PM (`Oct 9, 2026 3:45 PM`). `military` is the previous 24-hour stamp (`Oct 9, 2026 15:45`). Also `us` (`10/9/2026 3:45 PM`), `uk` (`09/10/2026 15:45`), `eu` (`09.10.2026 15:45`), `iso` (`2026-10-09 15:45`), and `east_asia` (`2026/10/09 15:45`). Not part of `theme` or `skin_json`. The phone stores the same id. An unknown id becomes `ampm` |
+| `file_offer_ttl_secs` | `3600` | How long a file this device shares can still be started, in seconds. `900`, `3600` (1 hour), `21600`, `86400`, or `604800`. Anything else becomes `3600`. The phone stores the same number. A download already in progress keeps going while it makes progress |
 | `room_list_order_json` | `{"mode":"name_asc","pinned":[],"manual":[]}` | Rooms list order: name or people count, either way, a manual order, rooms kept at the top of their group, which supernodes have their rooms folded (`collapsed`), and the supernode row order (`nodes`, name A–Z until a row is moved). The phone stores the same JSON |
 
 ## Data and Files

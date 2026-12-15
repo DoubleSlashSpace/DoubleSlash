@@ -2098,6 +2098,30 @@ Item {
                 }
 
                 SettingsCard {
+                    title: qsTr("File offers")
+                    subtitle: qsTr("Files you share stay available for this long. A download that is already moving keeps going while it makes progress, and stops after an hour with none. Deleting the message withdraws the file.")
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: root.settingsGridColumns(width)
+                        columnSpacing: Theme.spacingXl
+                        rowSpacing: Theme.spacingMd
+
+                        Label { text: qsTr("Available for"); color: Theme.muted; Layout.alignment: parent.columns === 1 ? Qt.AlignLeft : Qt.AlignRight }
+                        ComboBox {
+                            Layout.fillWidth: true
+                            model: [qsTr("15 minutes"), qsTr("1 hour"), qsTr("6 hours"), qsTr("24 hours"), qsTr("7 days")]
+                            property var values: [900, 3600, 21600, 86400, 604800]
+                            currentIndex: root.indexOf(values, root.settings ? root.settings.file_offer_ttl_secs : 3600, 1)
+                            onActivated: {
+                                if (root.settings && currentIndex >= 0)
+                                    root.settings.file_offer_ttl_secs = values[currentIndex]
+                            }
+                        }
+                    }
+                }
+
+                SettingsCard {
                     title: qsTr("Appearance")
                     subtitle: qsTr("Theme, skin and colours. A skin copied here pastes into the Android app too.")
 

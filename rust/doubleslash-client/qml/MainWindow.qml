@@ -1710,6 +1710,9 @@ ApplicationWindow {
         function onTime_formatChanged() {
             applyTimeFormat(settingsModel.time_format)
         }
+        function onFile_offer_ttl_secsChanged() {
+            backend.setFileOfferTtlSecs(settingsModel.file_offer_ttl_secs)
+        }
         // Keep the bridge's applied avatar config in lockstep with settings so
         // every self-avatar site (voice rail, own room messages, …) resolves to
         // the same config as the Settings preview — including after a profile
@@ -1754,6 +1757,7 @@ ApplicationWindow {
         applyFontScale(settingsModel.font_scale_percent)
         applyIconScale(settingsModel.icon_scale_percent)
         applyTimeFormat(settingsModel.time_format)
+        backend.setFileOfferTtlSecs(settingsModel.file_offer_ttl_secs)
         root.refreshVideoEncoderAvailable()
 
         // Announce the (empty) watched set. Not a no-op: the supernode treats

@@ -191,6 +191,9 @@ pub(super) enum InternalEvent {
         rel_path: String,
         transfer_id: String,
         purpose: String,
+        /// Advertisement window copied from the share command. A later
+        /// settings change does not rewrite an offer already being hashed.
+        offer_ttl_secs: f64,
         result: Result<PreparedOffer, String>,
     },
     /// A streamed download's `.part` file has been hashed off the loop.

@@ -1665,6 +1665,22 @@ fn space_grant_field(
     serde_json::to_string(&grant).unwrap_or_default()
 }
 
+/// Advertisement window from a `file.send` / `file.send_room` command.
+///
+/// Missing, zero, or non-finite input is one hour. A value past the ends is
+/// pulled back into the range the core keeps.
+fn offer_ttl_secs(parsed: &Value) -> f64 {
+    let Some(v) = parsed.get("offer_ttl_secs") else {
+        return doubleslash_client::file_transfer::OFFER_TTL_SECS;
+    };
+    let secs = v
+        .as_f64()
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_u64().map(|n| n as f64))
+        .unwrap_or(doubleslash_client::file_transfer::OFFER_TTL_SECS);
+    doubleslash_client::file_transfer::clamp_offer_ttl_secs(secs)
+}
+
 /// Advertise a file to a room, echoing it into the room's history.
 ///
 /// Unlike a 1:1 offer nothing is sent yet: the advertisement reaches the room
@@ -1708,6 +1724,7 @@ fn send_room_file(session: &Session, parsed: &Value) -> Value {
         // a desktop receiver files anything else as a 1:1 file from the
         // sender — the attachment showed up in their DM, not in the room.
         purpose: "room_file".to_owned(),
+        offer_ttl_secs: offer_ttl_secs(parsed),
     });
 
     let sender_handle = session
@@ -1786,6 +1803,7 @@ fn send_file(session: &Session, parsed: &Value) -> Value {
         path: path.to_owned(),
         transfer_id: transfer_id.clone(),
         purpose: "file".to_owned(),
+        offer_ttl_secs: offer_ttl_secs(parsed),
     });
 
     let kind = doubleslash_client::chat_store::message_kind_for_path(&rel_path);

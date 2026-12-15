@@ -723,6 +723,12 @@ impl ConnectionManager {
         &mut self.room_file_mgr
     }
 
+    /// Test-only: the 1:1 file manager.
+    #[cfg(test)]
+    pub(super) fn test_file_mgr(&mut self) -> &mut FileTransferManager {
+        &mut self.file_mgr
+    }
+
     /// Test-only: what `ConnectionCommand::SendSfuFile` runs.
     #[cfg(test)]
     pub(super) fn test_send_room_file(
@@ -741,6 +747,7 @@ impl ConnectionManager {
             path.to_owned(),
             transfer_id.to_owned(),
             "room_file".to_owned(),
+            crate::file_transfer::OFFER_TTL_SECS,
         );
     }
 
@@ -1404,13 +1411,14 @@ impl ConnectionManager {
                             )
                             .await;
                         }
-                        ConnectionCommand::SendSfuFile { supernode_id, room_id, rel_path, path, transfer_id, purpose } => {
+                        ConnectionCommand::SendSfuFile { supernode_id, room_id, rel_path, path, transfer_id, purpose, offer_ttl_secs } => {
                             self.prepare_offer(
                                 OfferTarget::Room { supernode_id, room_id },
                                 rel_path,
                                 path,
                                 transfer_id,
                                 purpose,
+                                offer_ttl_secs,
                             );
                         }
                         ConnectionCommand::BlockPeer { peer_id, label, purge_messages } => {
@@ -1475,13 +1483,14 @@ impl ConnectionManager {
                                 &space_grant,
                             ));
                         }
-                        ConnectionCommand::SendFile { peer_id, rel_path, path, transfer_id, purpose } => {
+                        ConnectionCommand::SendFile { peer_id, rel_path, path, transfer_id, purpose, offer_ttl_secs } => {
                             self.prepare_offer(
                                 OfferTarget::Peer { peer_id },
                                 rel_path,
                                 path,
                                 transfer_id,
                                 purpose,
+                                offer_ttl_secs,
                             );
                         }
                         ConnectionCommand::AcceptFile { transfer_id } => {
@@ -2483,10 +2492,18 @@ impl ConnectionManager {
                 rel_path,
                 transfer_id,
                 purpose,
+                offer_ttl_secs,
                 result,
             } => {
-                self.offer_prepared(target, rel_path, transfer_id, purpose, result)
-                    .await;
+                self.offer_prepared(
+                    target,
+                    rel_path,
+                    transfer_id,
+                    purpose,
+                    offer_ttl_secs,
+                    result,
+                )
+                .await;
             }
             InternalEvent::FileHashed {
                 transfer_id,

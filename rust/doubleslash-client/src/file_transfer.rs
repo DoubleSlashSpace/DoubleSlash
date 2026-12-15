@@ -91,14 +91,44 @@ const STALL_BACKOFF_MAX_SECS: f64 = 5.0;
 /// collects it an hour later.
 const STALL_GIVE_UP_SECS: f64 = 120.0;
 
-/// How long an outbound offer stays answerable by a late `SfuFileRequest`.
+/// Default time a new download of an offer can still be started.
 ///
-/// The supernode caches nothing, so this is the entire window in which a room
-/// member can accept a file and have it re-streamed from the sender's disk.
+/// The client sharing the file chooses the window for that offer. This is the
+/// value until they change it. The supernode caches nothing, so a member who
+/// has not started yet is served only while the sharing client still holds
+/// the file. A download that has already started keeps going while it makes
+/// progress; [`TRANSFER_IDLE_SECS`] is that separate clock.
 pub const OFFER_TTL_SECS: f64 = 3600.0;
-/// Active transfers expire after an hour without progress, not an hour after
-/// the offer. A slow, progressing download may take longer than the offer TTL.
+/// Shortest advertisement window `clamp_offer_ttl_secs` will keep.
+pub const OFFER_TTL_MIN_SECS: f64 = 60.0;
+/// Longest advertisement window `clamp_offer_ttl_secs` will keep (7 days).
+pub const OFFER_TTL_MAX_SECS: f64 = 7.0 * 24.0 * 3600.0;
+/// Settings choices, in seconds: 15 minutes, 1 hour, 6 hours, 24 hours, 7 days.
+pub const FILE_OFFER_TTL_CHOICES_SECS: [i32; 5] = [900, 3_600, 21_600, 86_400, 604_800];
+/// Active transfers expire after an hour without progress, not when the
+/// advertisement window ends. A slow, progressing download may take longer
+/// than the time the sharing client chose.
 const TRANSFER_IDLE_SECS: f64 = 3600.0;
+
+/// The sharing client's setting. Anything outside [`FILE_OFFER_TTL_CHOICES_SECS`]
+/// becomes [`OFFER_TTL_SECS`].
+pub fn normalize_file_offer_ttl_secs(value: i32) -> i32 {
+    if FILE_OFFER_TTL_CHOICES_SECS.contains(&value) {
+        value
+    } else {
+        OFFER_TTL_SECS as i32
+    }
+}
+
+/// Window stored on an offer. Missing, zero, or non-finite input is the default.
+/// A value past the ends is pulled back to [`OFFER_TTL_MIN_SECS`] or
+/// [`OFFER_TTL_MAX_SECS`].
+pub fn clamp_offer_ttl_secs(secs: f64) -> f64 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return OFFER_TTL_SECS;
+    }
+    secs.clamp(OFFER_TTL_MIN_SECS, OFFER_TTL_MAX_SECS)
+}
 
 /// How long a pull may go without a new or duplicate chunk before it resumes.
 ///
@@ -226,6 +256,9 @@ pub struct OutboundTransfer {
     pub compressed: bool,
     pub is_delta: bool,
     pub created_at: f64,
+    /// Seconds after [`Self::created_at`] during which a new requester is served.
+    /// The sharing client sets this; [`OFFER_TTL_SECS`] is the default.
+    pub offer_ttl_secs: f64,
     last_progress_at: f64,
     /// Room transfers only: the peer this stream is being sent to.
     ///
@@ -344,6 +377,10 @@ pub struct InboundTransfer {
     pub is_delta: bool,
     pub base_sha256: String,
     pub created_at: f64,
+    /// Seconds after [`Self::created_at`] that this offer stays listed here.
+    /// Taken from the sharing client's offer. Missing on the wire means
+    /// [`OFFER_TTL_SECS`].
+    offer_ttl_secs: f64,
     last_progress_at: f64,
     /// Terminal-state timestamp, for eviction. `None` while still active.
     ///
@@ -406,6 +443,7 @@ impl InboundTransfer {
             is_delta,
             base_sha256,
             created_at: now,
+            offer_ttl_secs: OFFER_TTL_SECS,
             last_progress_at: now,
             finished_at: None,
             pull_requested_at: if auto_accept { Some(now) } else { None },
@@ -781,8 +819,9 @@ pub struct FileTransferManager {
     /// Old file data keyed by rel_path, for delta application on receive.
     old_data_store: HashMap<String, Vec<u8>>,
     /// Offers this process withdrew (user deleted the message) or that aged
-    /// past [`OFFER_TTL_SECS`]. A request for one of these should be refused
-    /// with "no longer shared". A request for an id we never held must not —
+    /// past the window the sharing client set. A new request for one of these
+    /// should be refused with "no longer shared". A download that already
+    /// started is still served. A request for an id we never held must not —
     /// device routing delivers `SfuFileRequest` to every endpoint of the
     /// identity, and a sibling that never had the file must not revoke it
     /// out from under the device that did.
@@ -886,11 +925,11 @@ impl FileTransferManager {
             }
         }
 
-        // Outbound offers stay answerable for OFFER_TTL_SECS so a room member
-        // who accepts late still gets a re-stream; a path-backed offer holds
-        // no payload bytes, only a path. Completing a stream used to stamp
-        // `finished_at` and then drop the offer after TRANSFER_RETAIN_SECS,
-        // which cut the pull window from an hour to five minutes.
+        // Outbound offers stay answerable for the window the sharing client
+        // chose, so a room member who accepts inside that window still gets a
+        // re-stream. A path-backed offer holds no payload bytes, only a path.
+        // Completing a stream used to stamp `finished_at` and then drop the
+        // offer after TRANSFER_RETAIN_SECS, which cut the pull window short.
         //
         // An inline source *is* the payload (up to INLINE_MAX), and nothing
         // re-pulls a finished one — room offers are always path-backed, and a
@@ -902,8 +941,18 @@ impl FileTransferManager {
                 (_, None) if x.state == TransferState::Transferring => {
                     now - x.last_progress_at < TRANSFER_IDLE_SECS
                 }
+                // COMPLETE puts the offer back to Pending. A member who still
+                // has holes can ask again while that pull has made progress
+                // inside the idle window, after the advertisement time has passed.
+                (_, None)
+                    if x.pulls
+                        .values()
+                        .any(|pull| now - pull.last_progress_at < TRANSFER_IDLE_SECS) =>
+                {
+                    true
+                }
                 (TransferSource::Inline(_), Some(t)) => now - t < TRANSFER_RETAIN_SECS,
-                _ => now - x.created_at < OFFER_TTL_SECS,
+                _ => now - x.created_at < x.offer_ttl_secs,
             };
             if !keep {
                 expired_out.push(id.clone());
@@ -920,9 +969,9 @@ impl FileTransferManager {
         self.inbound.retain(|_, x| {
             let keep = match x.finished_at {
                 Some(t) => now - t < TRANSFER_RETAIN_SECS,
-                // A download that took longer than OFFER_TTL_SECS is still
-                // live while its hash runs; judging it by age would delete
-                // the `.part` from under the hash.
+                // A download that took longer than the advertisement window is
+                // still live while its hash runs; judging it by age would
+                // delete the `.part` from under the hash.
                 None if matches!(
                     x.state,
                     TransferState::Transferring | TransferState::Verifying
@@ -930,7 +979,7 @@ impl FileTransferManager {
                 {
                     now - x.last_progress_at < TRANSFER_IDLE_SECS
                 }
-                None => now - x.created_at < OFFER_TTL_SECS,
+                None => now - x.created_at < x.offer_ttl_secs,
             };
             if !keep {
                 if let TransferSink::PartFile { path, .. } = &x.sink {
@@ -957,8 +1006,8 @@ impl FileTransferManager {
     /// A room member asked for `transfer_id` → start a stream addressed to them.
     ///
     /// The supernode caches nothing, so this is how a late acceptor gets the
-    /// file: the offer is still on record (until [`OFFER_TTL_SECS`]) and the
-    /// payload is re-read from the sender's disk. Returns the first slice of
+    /// file: the offer is still on record (until the sharing client's window)
+    /// and the payload is re-read from the sender's disk. Returns the first slice of
     /// chunk events, or an empty vec if the offer is unknown or expired.
     pub fn start_stream_for(
         &mut self,
@@ -1014,19 +1063,27 @@ impl FileTransferManager {
         room_id: &str,
         supernode_id: &str,
     ) -> Vec<TransferEvent> {
-        if self.offer_was_withdrawn(transfer_id) {
+        // A user delete removes the record and tombstones it. Age alone does
+        // not: a member who already started keeps their cursor.
+        if self.revoked.contains_key(transfer_id) {
             return vec![];
         }
         let Some(xfer) = self.outbound.get_mut(transfer_id) else {
             debug!("[file] request for unknown/expired transfer {transfer_id}; ignoring");
             return vec![];
         };
+        let stored = Self::stored_pull_key(&xfer.pulls, requester);
+        let aged = unix_now_f64() - xfer.created_at >= xfer.offer_ttl_secs;
+        if aged && stored.is_none() {
+            return vec![];
+        }
+        let requester_key = stored.unwrap_or_else(|| requester.to_owned());
         if xfer.supernode_id.is_empty() && !supernode_id.is_empty() {
             xfer.supernode_id = supernode_id.to_owned();
         }
         let now = unix_now_f64();
         let total = xfer.total_chunks;
-        let pull = xfer.pulls.entry(requester.to_owned()).or_default();
+        let pull = xfer.pulls.entry(requester_key.clone()).or_default();
         pull.chunks_sent = from_chunk.min(total);
         if !room_id.is_empty() {
             pull.room_id = room_id.to_owned();
@@ -1041,8 +1098,8 @@ impl FileTransferManager {
         xfer.state = TransferState::Transferring;
         xfer.last_progress_at = now;
         xfer.finished_at = None;
-        let (evs, next, _done) = emit_chunks(xfer, cursor, budget, requester);
-        if let Some(pull) = xfer.pulls.get_mut(requester) {
+        let (evs, next, _done) = emit_chunks(xfer, cursor, budget, &requester_key);
+        if let Some(pull) = xfer.pulls.get_mut(&requester_key) {
             pull.chunks_sent = next;
             if xfer.state == TransferState::Failed {
                 pull.state = TransferState::Failed;
@@ -1216,17 +1273,53 @@ impl FileTransferManager {
         self.outbound.contains_key(transfer_id)
     }
 
-    /// True if *this* process withdrew or expired the offer.
+    /// True if *this* process withdrew the offer, or its advertisement window
+    /// has passed.
     ///
     /// Distinct from [`Self::has_outbound`]: a sibling device of the same
     /// identity never held the bytes, so a request arriving there is unknown,
-    /// not withdrawn.
+    /// not withdrawn. A member who already has a pull is still served after
+    /// the window; callers check [`Self::has_pull_from`] before refusing.
     pub fn offer_was_withdrawn(&self, transfer_id: &str) -> bool {
         self.revoked.contains_key(transfer_id)
             || self
                 .outbound
                 .get(transfer_id)
-                .is_some_and(|x| unix_now_f64() - x.created_at >= OFFER_TTL_SECS)
+                .is_some_and(|x| unix_now_f64() - x.created_at >= x.offer_ttl_secs)
+    }
+
+    /// True when `requester` already has a pull of this offer.
+    ///
+    /// Padded and unpadded ids name the same member. The stored key is the one
+    /// the first request used, so a later resume does not open a second pull.
+    pub fn has_pull_from(&self, transfer_id: &str, requester: &str) -> bool {
+        self.outbound
+            .get(transfer_id)
+            .is_some_and(|xfer| Self::stored_pull_key(&xfer.pulls, requester).is_some())
+    }
+
+    fn stored_pull_key(pulls: &HashMap<String, RoomPull>, requester: &str) -> Option<String> {
+        if pulls.contains_key(requester) {
+            return Some(requester.to_owned());
+        }
+        let want = requester.trim_end_matches('=');
+        if want.is_empty() {
+            return None;
+        }
+        pulls
+            .keys()
+            .find(|key| key.trim_end_matches('=') == want)
+            .cloned()
+    }
+
+    /// Record the advertisement window from an offer we received.
+    ///
+    /// An offer that omits the field keeps [`OFFER_TTL_SECS`], set when the
+    /// inbound record was created. Called only when the frame carried one.
+    pub fn set_inbound_offer_ttl(&mut self, transfer_id: &str, secs: f64) {
+        if let Some(x) = self.inbound.get_mut(transfer_id) {
+            x.offer_ttl_secs = clamp_offer_ttl_secs(secs);
+        }
     }
 
     /// True if we have an inbound transfer in flight (offer accepted or pending).
@@ -1320,6 +1413,14 @@ impl FileTransferManager {
     /// Fraction of chunks stored, for a UI that is resuming a partial.
     pub fn inbound_progress(&self, transfer_id: &str) -> Option<f64> {
         self.inbound.get(transfer_id).map(|x| x.progress())
+    }
+
+    /// Test-only: pretend outbound offer `transfer_id` was created `secs` ago.
+    #[cfg(test)]
+    pub(crate) fn test_backdate_offer(&mut self, transfer_id: &str, secs: f64) {
+        if let Some(x) = self.outbound.get_mut(transfer_id) {
+            x.created_at = unix_now_f64() - secs;
+        }
     }
 
     /// Test-only: pretend the pull for `transfer_id` was requested `secs` ago.
@@ -1487,6 +1588,7 @@ impl FileTransferManager {
         if let Some(pull) = xfer.pulls.get_mut(requester) {
             pull.state = TransferState::Complete;
             pull.retry_after = 0.0;
+            pull.last_progress_at = unix_now_f64();
         }
         let still = xfer
             .pulls
@@ -1531,7 +1633,7 @@ impl FileTransferManager {
         transfer_id: Option<&str>,
     ) -> Result<(String, Vec<TransferEvent>), String> {
         let offer = prepare_inline_offer(rel_path, data, purpose, old_data, transfer_id)?;
-        Ok(self.insert_prepared(peer_id, rel_path, offer, auto_push))
+        Ok(self.insert_prepared(peer_id, rel_path, offer, auto_push, OFFER_TTL_SECS))
     }
 
     /// Create an outbound offer for a file on disk, without reading it in.
@@ -1566,19 +1668,30 @@ impl FileTransferManager {
         transfer_id: Option<&str>,
     ) -> Result<(String, Vec<TransferEvent>), String> {
         let offer = prepare_path_offer(path, purpose, transfer_id)?;
-        Ok(self.insert_prepared(peer_id, rel_path, offer, auto_push))
+        Ok(self.insert_prepared(peer_id, rel_path, offer, auto_push, OFFER_TTL_SECS))
     }
 
     /// Record an offer built by [`prepare_path_offer`] or
     /// [`prepare_inline_offer`] and build its OFFER frame.
+    ///
+    /// `offer_ttl_secs` is how long a new download can still be started. It is
+    /// the sharing client's choice, clamped into the allowed range.
     pub fn insert_prepared(
         &mut self,
         peer_id: &str,
         rel_path: &str,
         offer: PreparedOffer,
         auto_push: bool,
+        offer_ttl_secs: f64,
     ) -> (String, Vec<TransferEvent>) {
-        self.insert_offer(peer_id, rel_path, offer.source, offer.meta, auto_push)
+        self.insert_offer(
+            peer_id,
+            rel_path,
+            offer.source,
+            offer.meta,
+            auto_push,
+            offer_ttl_secs,
+        )
     }
 
     /// Record an outbound transfer and build its OFFER frame.
@@ -1589,6 +1702,7 @@ impl FileTransferManager {
         source: TransferSource,
         meta: OfferMeta,
         auto_push: bool,
+        offer_ttl_secs: f64,
     ) -> (String, Vec<TransferEvent>) {
         let total_chunks = meta.payload_len.div_ceil(CHUNK_SIZE).max(1);
         let transfer_id = meta.transfer_id;
@@ -1606,6 +1720,7 @@ impl FileTransferManager {
             compressed: meta.compressed,
             is_delta: meta.is_delta,
             created_at: unix_now_f64(),
+            offer_ttl_secs: clamp_offer_ttl_secs(offer_ttl_secs),
             last_progress_at: unix_now_f64(),
             to: String::new(),
             finished_at: None,
@@ -1629,6 +1744,10 @@ impl FileTransferManager {
             Value::Number(meta.payload_len.into()),
         );
         offer_payload.insert("total_chunks".into(), Value::Number(total_chunks.into()));
+        offer_payload.insert(
+            "offer_ttl_secs".into(),
+            Value::from(xfer.offer_ttl_secs.round() as u64),
+        );
         offer_payload.insert("purpose".into(), Value::String(meta.purpose));
         offer_payload.insert("compressed".into(), Value::Bool(meta.compressed));
         offer_payload.insert("is_delta".into(), Value::Bool(meta.is_delta));
@@ -1660,20 +1779,25 @@ impl FileTransferManager {
 
     /// Peer accepted, or asked to continue from `resume_from`.
     ///
-    /// A first accept (`resume_from == None`) only starts a `Pending` offer.
-    /// A resume restarts a live, failed, or finished offer from that chunk:
+    /// A first accept (`resume_from == None`) only starts a `Pending` offer,
+    /// and only inside the advertisement window. A resume restarts a live,
+    /// failed, or finished offer from that chunk, including after the window:
     /// the receiver is repairing a hole, and the bytes are still on disk.
     pub fn on_transfer_accepted_from(
         &mut self,
         transfer_id: &str,
         resume_from: Option<usize>,
     ) -> Vec<TransferEvent> {
-        if self.offer_was_withdrawn(transfer_id) {
+        if self.revoked.contains_key(transfer_id) {
             return vec![];
         }
         let Some(xfer) = self.outbound.get_mut(transfer_id) else {
             return vec![];
         };
+        let aged = unix_now_f64() - xfer.created_at >= xfer.offer_ttl_secs;
+        if aged && resume_from.is_none() {
+            return vec![];
+        }
         if resume_from.is_none() && xfer.state != TransferState::Pending {
             return vec![];
         }
@@ -4029,6 +4153,146 @@ mod tests {
             "the .part file must be renamed on success"
         );
         let _ = std::fs::remove_file(&saved_path);
+    }
+
+    fn path_offer(
+        mgr: &mut FileTransferManager,
+        id: &str,
+        ttl: f64,
+    ) -> (tempfile::TempDir, String, Vec<TransferEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        std::fs::write(&src, [9u8; 64]).unwrap();
+        let offer = prepare_path_offer(&src, "file", Some(id)).unwrap();
+        let (tid, evs) = mgr.insert_prepared("peer", "a.bin", offer, false, ttl);
+        (dir, tid, evs)
+    }
+
+    /// The sharing client chooses the advertisement window, and a member who
+    /// already started is still served after it. A different member is not.
+    #[test]
+    fn a_room_pull_continues_past_the_sharers_window() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid, _) = path_offer(&mut mgr, "ttl-pull", 900.0);
+        assert!(!mgr
+            .start_room_pull(&tid, "alice=", 0, 4, "room", "sn")
+            .is_empty());
+        let old = unix_now_f64() - 901.0;
+        mgr.outbound.get_mut(&tid).unwrap().created_at = old;
+        mgr.note_pull_progress(&tid, "alice=");
+        assert_eq!(mgr.gc(), 0);
+        assert!(mgr.offer_was_withdrawn(&tid));
+        assert!(
+            !mgr.start_room_pull(&tid, "alice", 1, 4, "room", "sn")
+                .is_empty(),
+            "the same member, padding aside, keeps the pull"
+        );
+        assert_eq!(mgr.outbound.get(&tid).unwrap().pulls.len(), 1);
+        assert!(
+            mgr.start_room_pull(&tid, "bob", 0, 4, "room", "sn")
+                .is_empty(),
+            "a member who has not started is refused after the window"
+        );
+        assert_eq!(mgr.outbound.get(&tid).unwrap().pulls.len(), 1);
+        // The offer is still Transferring, so gc judges the offer clock. That
+        // clock is the idle hour, which is longer than this 15-minute window.
+        let idle = unix_now_f64() - TRANSFER_IDLE_SECS - 1.0;
+        {
+            let x = mgr.outbound.get_mut(&tid).unwrap();
+            x.last_progress_at = idle;
+            for pull in x.pulls.values_mut() {
+                pull.last_progress_at = idle;
+            }
+        }
+        assert_eq!(mgr.gc(), 1);
+        assert!(mgr.offer_was_withdrawn(&tid));
+    }
+
+    /// Completing one member puts the offer back to Pending. Their pull clock
+    /// still holds it past the advertisement window.
+    #[test]
+    fn a_finished_pull_is_kept_while_that_member_made_progress() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid, _) = path_offer(&mut mgr, "ttl-done", OFFER_TTL_SECS);
+        mgr.start_room_pull(&tid, "alice", 0, 4, "room", "sn");
+        mgr.mark_pull_complete(&tid, "alice");
+        let old = unix_now_f64() - OFFER_TTL_SECS - 1.0;
+        mgr.outbound.get_mut(&tid).unwrap().created_at = old;
+        assert_eq!(mgr.gc(), 0, "a fresh pull clock outlives the window");
+        let x = mgr.outbound.get_mut(&tid).unwrap();
+        for pull in x.pulls.values_mut() {
+            pull.last_progress_at = old;
+        }
+        assert_eq!(mgr.gc(), 1);
+        assert!(mgr.offer_was_withdrawn(&tid));
+    }
+
+    /// A 1:1 resume, including one that starts at chunk 0, continues after the
+    /// window. A first accept does not.
+    #[test]
+    fn a_direct_resume_continues_past_the_advertisement_window() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid, _) = path_offer(&mut mgr, "ttl-direct", OFFER_TTL_SECS);
+        assert!(!mgr.on_transfer_accepted(&tid).is_empty());
+        mgr.outbound.get_mut(&tid).unwrap().created_at = unix_now_f64() - OFFER_TTL_SECS - 1.0;
+        assert!(mgr.offer_was_withdrawn(&tid));
+        assert!(!mgr.on_transfer_accepted_from(&tid, Some(0)).is_empty());
+        mgr.outbound.get_mut(&tid).unwrap().state = TransferState::Pending;
+        assert!(mgr.on_transfer_accepted_from(&tid, None).is_empty());
+    }
+
+    #[test]
+    fn the_sharer_chooses_how_long_a_new_download_can_start() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid, evs) = path_offer(&mut mgr, "ttl-900", 900.0);
+        assert_eq!(mgr.outbound.get(&tid).unwrap().offer_ttl_secs, 900.0);
+        let payload = evs.iter().find_map(|ev| match ev {
+            TransferEvent::SendMessage { payload, .. } => Some(payload),
+            _ => None,
+        });
+        assert_eq!(
+            payload
+                .and_then(|p| p.get("offer_ttl_secs"))
+                .and_then(Value::as_u64),
+            Some(900)
+        );
+
+        let (_zero_dir, zero, _) = path_offer(&mut mgr, "ttl-zero", 0.0);
+        assert_eq!(
+            mgr.outbound.get(&zero).unwrap().offer_ttl_secs,
+            OFFER_TTL_SECS
+        );
+        let (_nan_dir, nan, _) = path_offer(&mut mgr, "ttl-nan", f64::NAN);
+        assert_eq!(
+            mgr.outbound.get(&nan).unwrap().offer_ttl_secs,
+            OFFER_TTL_SECS
+        );
+        let (_huge_dir, huge, _) = path_offer(&mut mgr, "ttl-huge", OFFER_TTL_MAX_SECS + 10_000.0);
+        assert_eq!(
+            mgr.outbound.get(&huge).unwrap().offer_ttl_secs,
+            OFFER_TTL_MAX_SECS
+        );
+        assert_eq!(normalize_file_offer_ttl_secs(120), OFFER_TTL_SECS as i32);
+        assert_eq!(clamp_offer_ttl_secs(120.0), 120.0);
+    }
+
+    /// A chip that has not started yet uses the window the sharer sent.
+    #[test]
+    fn a_pending_offer_uses_the_sharers_window() {
+        let mut receiver = FileTransferManager::new();
+        receiver.on_offer_received(
+            "peer", "short", "a.bin", "00", 16, 1, "file", false, false, "",
+        );
+        receiver.set_inbound_offer_ttl("short", 120.0);
+        receiver.inbound.get_mut("short").unwrap().created_at = unix_now_f64() - 121.0;
+        assert_eq!(receiver.gc(), 1);
+
+        receiver.on_offer_received(
+            "peer", "hour", "a.bin", "00", 16, 1, "file", false, false, "",
+        );
+        receiver.inbound.get_mut("hour").unwrap().created_at = unix_now_f64() - 121.0;
+        assert_eq!(receiver.gc(), 0);
+        receiver.discard_inbound("hour");
     }
 
     /// Finished transfers used to stay in both maps forever, holding their full

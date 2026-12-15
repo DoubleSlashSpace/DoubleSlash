@@ -29,6 +29,18 @@ fn same_supernode_pad(a: &str, b: &str) -> bool {
     a == b || a.trim_end_matches('=') == b.trim_end_matches('=')
 }
 
+/// `offer_ttl_secs` from an offer payload, when the frame carried a number.
+///
+/// Missing stays the receiver's default. [`FileTransferManager::set_inbound_offer_ttl`]
+/// clamps a number that is present.
+fn json_offer_ttl(value: Option<&Value>) -> Option<f64> {
+    let v = value?;
+    v.as_u64()
+        .map(|n| n as f64)
+        .or_else(|| v.as_i64().filter(|n| *n >= 0).map(|n| n as f64))
+        .or_else(|| v.as_f64())
+}
+
 impl ConnectionManager {
     /// Remember a DNS name from `SupernodeInfo` beside the IP we already dial.
     /// The next time that IP fails, the WebSocket task resolves an ordinary
@@ -2143,6 +2155,9 @@ impl ConnectionManager {
                     delt,
                     &bsha,
                 );
+                if let Some(secs) = json_offer_ttl(msg.payload.get("offer_ttl_secs")) {
+                    self.file_mgr.set_inbound_offer_ttl(&tid, secs);
+                }
                 self.dispatch_transfer_events(evs).await;
             }
             MessageType::FileTransferAccept => {
@@ -2152,13 +2167,24 @@ impl ConnectionManager {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                // The offer may be gone — revoked when we deleted the message.
-                // Say so, or the peer waits forever for chunks that will never
+                let resume_from = msg
+                    .payload
+                    .get("resume_from")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                // The offer may be gone — revoked when we deleted the message,
+                // or past the window the sharing client set for a first accept.
+                // A resume (including from chunk 0) is a download that already
+                // started, and that window does not end it. Say so when we do
+                // refuse, or the peer waits forever for chunks that will never
                 // come. A sibling device of this identity that never held the
                 // offer must not refuse: device routing fans the accept to
                 // every endpoint, and a "no longer shared" from the empty one
                 // cancelled a live download on Bobert.
-                if !self.file_mgr.has_outbound(&tid) || self.file_mgr.offer_was_withdrawn(&tid) {
+                let continuing = resume_from.is_some() && self.file_mgr.has_outbound(&tid);
+                if !self.file_mgr.has_outbound(&tid)
+                    || (self.file_mgr.offer_was_withdrawn(&tid) && !continuing)
+                {
                     if !self.file_mgr.offer_was_withdrawn(&tid) {
                         debug!(
                             "[core.file.v1] {} accepted transfer {} we do not hold; ignoring",
@@ -2184,11 +2210,6 @@ impl ConnectionManager {
                     self.dispatch_outbound(err).await;
                     return;
                 }
-                let resume_from = msg
-                    .payload
-                    .get("resume_from")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize);
                 let evs = self.file_mgr.on_transfer_accepted_from(&tid, resume_from);
                 self.dispatch_transfer_events(evs).await;
             }
@@ -2583,6 +2604,9 @@ impl ConnectionManager {
             is_delta,
             &base_sha,
         );
+        if let Some(secs) = json_offer_ttl(msg.payload.get("offer_ttl_secs")) {
+            self.room_file_mgr.set_inbound_offer_ttl(&tid, secs);
+        }
         // Do NOT auto-accept. Room files are advertised and pulled: the user
         // decides, and only then does `accept_room_file` send an
         // SfuFileRequest. Auto-accepting here meant every member downloaded
@@ -2776,14 +2800,19 @@ impl ConnectionManager {
         if !to.is_empty() && !same_supernode_pad(to, &me) {
             return;
         }
-        // The offer may be gone: revoked when the sender deleted the message,
-        // or aged out past OFFER_TTL_SECS. Tell the requester so their chip
-        // fails instead of waiting forever for chunks that will never come.
-        // Do not revoke an id we never held — device routing delivers this
-        // request to every endpoint of the identity, and a sibling that
+        // The offer may be gone: the sender deleted the message, or its
+        // advertisement window has passed for someone who has not started.
+        // A member who already has a pull keeps it while that download makes
+        // progress. Tell a new requester so their chip fails instead of
+        // waiting. Do not revoke an id we never held — device routing delivers
+        // this request to every endpoint of the identity, and a sibling that
         // answers "no longer shared" discards the requester's inbound even
         // while the offering device is streaming.
-        if !self.room_file_mgr.has_outbound(&tid) || self.room_file_mgr.offer_was_withdrawn(&tid) {
+        let continuing = self.room_file_mgr.has_outbound(&tid)
+            && self.room_file_mgr.has_pull_from(&tid, &msg.sender);
+        if !self.room_file_mgr.has_outbound(&tid)
+            || (self.room_file_mgr.offer_was_withdrawn(&tid) && !continuing)
+        {
             if !self.room_file_mgr.offer_was_withdrawn(&tid) {
                 debug!(
                     "[room.file.v1] {} requested transfer {} we do not hold; ignoring",

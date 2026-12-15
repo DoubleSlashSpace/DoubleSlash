@@ -32,6 +32,7 @@ class AppSettings(context: Context) {
         put("skin", skin)
         put("font_scale_percent", fontScalePercent)
         put("time_format", timeFormat)
+        put("file_offer_ttl_secs", fileOfferTtlSecs)
         put("room_list_order", roomListOrderJson)
         put("room_message_alerts", roomMessageAlertsJson(roomMessageAlerts))
     }
@@ -47,6 +48,7 @@ class AppSettings(context: Context) {
         (values["skin"] as? JsonPrimitive)?.contentOrNull?.let { skin = it }
         (values["font_scale_percent"] as? JsonPrimitive)?.intOrNull?.let { fontScalePercent = it }
         (values["time_format"] as? JsonPrimitive)?.contentOrNull?.let { timeFormat = it }
+        (values["file_offer_ttl_secs"] as? JsonPrimitive)?.intOrNull?.let { fileOfferTtlSecs = it }
         (values["room_list_order"] as? JsonPrimitive)?.contentOrNull?.let { roomListOrderJson = it }
         (values["room_message_alerts"] as? JsonPrimitive)?.contentOrNull?.let {
             roomMessageAlerts = parseRoomMessageAlerts(it)
@@ -151,6 +153,16 @@ class AppSettings(context: Context) {
             .apply()
 
     /**
+     * How long a file this device shares can still be started, in seconds.
+     * Same choices as the desktop `file_offer_ttl_secs`. Not part of [skin].
+     */
+    var fileOfferTtlSecs: Int
+        get() = normalizeFileOfferTtlSecs(prefs.getInt(KEY_FILE_OFFER_TTL, FILE_OFFER_TTL_DEFAULT_SECS))
+        set(value) = prefs.edit()
+            .putInt(KEY_FILE_OFFER_TTL, normalizeFileOfferTtlSecs(value))
+            .apply()
+
+    /**
      * The skin: colour overrides on the theme, as the portable skin JSON the
      * desktop reads too (see `ui/Skin.kt`). Empty means the built-in palette.
      */
@@ -233,6 +245,21 @@ class AppSettings(context: Context) {
         private const val KEY_SKIN = "skin"
         private const val KEY_FONT_SCALE = "font_scale_percent"
         private const val KEY_TIME_FORMAT = "time_format"
+        private const val KEY_FILE_OFFER_TTL = "file_offer_ttl_secs"
+
+        /** Same as file_transfer::FILE_OFFER_TTL_CHOICES_SECS. */
+        val FILE_OFFER_TTL_CHOICES = listOf(
+            900 to "15 minutes",
+            3_600 to "1 hour",
+            21_600 to "6 hours",
+            86_400 to "24 hours",
+            604_800 to "7 days",
+        )
+
+        const val FILE_OFFER_TTL_DEFAULT_SECS = 3_600
+
+        fun normalizeFileOfferTtlSecs(value: Int): Int =
+            if (FILE_OFFER_TTL_CHOICES.any { it.first == value }) value else FILE_OFFER_TTL_DEFAULT_SECS
         private const val KEY_ROOM_LIST_ORDER = "room_list_order"
         private const val KEY_ROOM_MESSAGE_ALERTS = "room_message_alerts"
         private const val KEY_INPUT_GAIN = "input_gain"

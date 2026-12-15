@@ -142,6 +142,10 @@ pub mod ffi {
         /// `military` (24-hour), `us`, `uk`, `eu`, `iso`, `east_asia`.
         /// Not part of the skin. The phone stores the same id.
         #[qproperty(QString, time_format)]
+        /// How long a file this device shares can still be started, in
+        /// seconds. One of 900, 3600 (default, one hour), 21600, 86400,
+        /// 604800. Not part of the skin. The phone stores the same number.
+        #[qproperty(i32, file_offer_ttl_secs)]
         /// Rooms list order, shared in shape with the phone:
         /// `{"mode":"name_asc"|"name_desc"|"peers_asc"|"peers_desc"|"manual","pinned":["node:room"],"manual":["node:room"],"collapsed":["node"],"nodes":["node"]}`.
         /// Pinned rooms stay first among their siblings. Manual is used only
@@ -371,6 +375,10 @@ struct SettingsSnapshot {
     /// uses local 12-hour time with AM/PM.
     #[serde(default = "default_time_format")]
     time_format: String,
+    /// See the `file_offer_ttl_secs` qproperty. Missing on older files, so a
+    /// new download can still be started for one hour.
+    #[serde(default = "default_file_offer_ttl_secs")]
+    file_offer_ttl_secs: i32,
     /// See the `room_list_order_json` qproperty. Missing on older files, so
     /// the default is name A–Z with nothing pinned.
     #[serde(default = "default_room_list_order")]
@@ -488,6 +496,10 @@ fn default_time_format() -> String {
     "ampm".to_owned()
 }
 
+fn default_file_offer_ttl_secs() -> i32 {
+    crate::file_transfer::OFFER_TTL_SECS as i32
+}
+
 /// Ids both clients understand. Anything else is the 12-hour default.
 fn normalize_time_format(value: &str) -> String {
     match value {
@@ -583,6 +595,7 @@ impl Default for SettingsSnapshot {
             font_scale_percent: 0,
             icon_scale_percent: 0,
             time_format: default_time_format(),
+            file_offer_ttl_secs: default_file_offer_ttl_secs(),
             room_list_order_json: default_room_list_order(),
             room_message_alerts_json: default_room_message_alerts(),
             upnp_enabled: true,
@@ -667,6 +680,7 @@ pub struct SettingsModelRust {
     font_scale_percent: i32,
     icon_scale_percent: i32,
     time_format: QString,
+    file_offer_ttl_secs: i32,
     room_list_order_json: QString,
     room_message_alerts_json: QString,
     upnp_enabled: bool,
@@ -748,6 +762,9 @@ impl Default for SettingsModelRust {
             font_scale_percent: s.font_scale_percent,
             icon_scale_percent: s.icon_scale_percent,
             time_format: QString::from(s.time_format.as_str()),
+            file_offer_ttl_secs: crate::file_transfer::normalize_file_offer_ttl_secs(
+                s.file_offer_ttl_secs,
+            ),
             room_list_order_json: QString::from(s.room_list_order_json.as_str()),
             room_message_alerts_json: QString::from(s.room_message_alerts_json.as_str()),
             upnp_enabled: s.upnp_enabled,
@@ -921,6 +938,9 @@ impl ffi::SettingsModel {
             font_scale_percent: clamp_font_scale_percent(r.font_scale_percent),
             icon_scale_percent: clamp_icon_scale_percent(r.icon_scale_percent),
             time_format: normalize_time_format(&r.time_format.to_string()),
+            file_offer_ttl_secs: crate::file_transfer::normalize_file_offer_ttl_secs(
+                r.file_offer_ttl_secs,
+            ),
             room_list_order_json: r.room_list_order_json.to_string(),
             room_message_alerts_json: r.room_message_alerts_json.to_string(),
             upnp_enabled: r.upnp_enabled,
@@ -1192,6 +1212,10 @@ impl ffi::SettingsModel {
             normalize_time_format(&snap.time_format).as_str(),
         ));
         self.as_mut()
+            .set_file_offer_ttl_secs(crate::file_transfer::normalize_file_offer_ttl_secs(
+                snap.file_offer_ttl_secs,
+            ));
+        self.as_mut()
             .set_room_list_order_json(QString::from(snap.room_list_order_json.as_str()));
         self.as_mut()
             .set_room_message_alerts_json(QString::from(snap.room_message_alerts_json.as_str()));
@@ -1274,6 +1298,23 @@ mod tests {
         assert_eq!(normalize_time_format("iso"), "iso");
         assert_eq!(normalize_time_format("24h"), "ampm");
         assert_eq!(normalize_time_format(""), "ampm");
+    }
+
+    #[test]
+    fn file_offer_ttl_defaults_to_one_hour_and_keeps_only_the_choices() {
+        use crate::file_transfer::normalize_file_offer_ttl_secs;
+        assert_eq!(SettingsSnapshot::default().file_offer_ttl_secs, 3600);
+        match serde_json::from_str::<SettingsSnapshot>(r#"{"theme":"light"}"#) {
+            Ok(old) => assert_eq!(old.file_offer_ttl_secs, 3600),
+            Err(e) => panic!("old settings parse: {e}"),
+        }
+        match serde_json::from_str::<SettingsSnapshot>(r#"{"file_offer_ttl_secs":900}"#) {
+            Ok(kept) => assert_eq!(kept.file_offer_ttl_secs, 900),
+            Err(e) => panic!("900 setting parses: {e}"),
+        }
+        assert_eq!(normalize_file_offer_ttl_secs(604_800), 604_800);
+        assert_eq!(normalize_file_offer_ttl_secs(120), 3600);
+        assert_eq!(normalize_file_offer_ttl_secs(0), 3600);
     }
 
     #[test]

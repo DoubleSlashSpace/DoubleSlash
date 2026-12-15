@@ -24,6 +24,7 @@ impl ConnectionManager {
         path: String,
         transfer_id: String,
         purpose: String,
+        offer_ttl_secs: f64,
     ) {
         // Small 1:1 files keep the in-RAM path so compression and delta still
         // apply; large ones, and every room file, stream from disk. Room
@@ -63,6 +64,7 @@ impl ConnectionManager {
                     rel_path,
                     transfer_id,
                     purpose,
+                    offer_ttl_secs,
                     result,
                 })
                 .await;
@@ -77,6 +79,7 @@ impl ConnectionManager {
         rel_path: String,
         transfer_id: String,
         purpose: String,
+        offer_ttl_secs: f64,
         result: Result<PreparedOffer, String>,
     ) {
         if !self.offers_in_preparation.remove(&transfer_id) {
@@ -104,9 +107,13 @@ impl ConnectionManager {
                     }
                 };
                 let size = offer.size();
-                let (transfer_id, evs) = self
-                    .file_mgr
-                    .insert_prepared(&peer_id, &rel_path, offer, false);
+                let (transfer_id, evs) = self.file_mgr.insert_prepared(
+                    &peer_id,
+                    &rel_path,
+                    offer,
+                    false,
+                    offer_ttl_secs,
+                );
                 self.emit_event(ConnectionEvent::FileOffered {
                     transfer_id,
                     peer_id,
@@ -136,9 +143,13 @@ impl ConnectionManager {
                 // downloaded every file whether they wanted it or not. Chunks
                 // now flow only to peers who answer the offer with an
                 // SfuFileRequest, re-read from this path.
-                let (transfer_id, evs) = self
-                    .room_file_mgr
-                    .insert_prepared(&room_id, &rel_path, offer, false);
+                let (transfer_id, evs) = self.room_file_mgr.insert_prepared(
+                    &room_id,
+                    &rel_path,
+                    offer,
+                    false,
+                    offer_ttl_secs,
+                );
                 // Revoke later addresses the node that advertised the offer,
                 // which is not necessarily the sender's voice host.
                 self.room_file_mgr

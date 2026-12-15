@@ -2124,6 +2124,205 @@ async fn our_other_device_can_pull_a_file_we_posted() {
         .all(|m| m.payload.get("to").and_then(Value::as_str) == Some(me.as_str())));
 }
 
+fn signed_room_pull(
+    from: &crate::identity::Identity,
+    tid: &str,
+    to: &str,
+    resume_from: Option<u64>,
+) -> crate::protocol::SignalingMessage {
+    use serde_json::Value;
+    let mut msg = signed_room_file_msg(from, MessageType::SfuFileRequest, tid, to);
+    if let Some(from_chunk) = resume_from {
+        msg.payload
+            .insert("resume_from".to_owned(), Value::from(from_chunk));
+        harness::sign(from, &mut msg);
+    }
+    msg
+}
+
+/// A member who already asked keeps receiving after the advertisement window.
+/// Someone who has not asked yet is refused, and only they get a revoke.
+#[tokio::test]
+async fn a_pull_already_started_continues_after_the_offer_window() {
+    use crate::identity::Identity;
+    use serde_json::Value;
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-A");
+    let me = t.identity.public_id();
+    let slot = t.cm.test_key_slot("SN-A", "default");
+    t.cm.test_mint_group_key(&slot);
+    let requester = Identity::generate();
+    let other = Identity::generate();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.bin");
+    std::fs::write(&src, vec![1u8; 64]).unwrap();
+    t.cm.test_room_file_mgr()
+        .offer_file_from_path_with_id(
+            "default",
+            "a.bin",
+            &src,
+            "room_file",
+            false,
+            Some("tid-live"),
+        )
+        .unwrap();
+
+    let chunks_of = |sent: Vec<crate::protocol::SignalingMessage>| {
+        sent.into_iter()
+            .filter(|m| m.msg_type == MessageType::SfuFileChunk)
+            .count()
+    };
+    // A 64-byte file is one chunk. Resuming at chunk 1 is still an answer:
+    // the sender emits COMPLETE and no further chunk.
+    let completes_of = |sent: Vec<crate::protocol::SignalingMessage>| {
+        sent.into_iter()
+            .filter(|m| m.msg_type == MessageType::SfuFileComplete)
+            .count()
+    };
+    let revokes_of = |sent: Vec<crate::protocol::SignalingMessage>, who: &str| {
+        sent.into_iter()
+            .filter(|m| {
+                m.msg_type == MessageType::SfuFileRevoke
+                    && m.payload.get("transfer_id").and_then(Value::as_str) == Some("tid-live")
+                    && m.payload.get("to").and_then(Value::as_str) == Some(who)
+            })
+            .count()
+    };
+
+    t.cm.handle_inbound_from_supernode(
+        "SN-A".into(),
+        signed_room_pull(&requester, "tid-live", &me, None),
+    )
+    .await;
+    let first = harness::drain_ws(&mut sn);
+    assert!(chunks_of(first) > 0, "the first request starts the pull");
+
+    t.cm.test_room_file_mgr()
+        .test_backdate_offer("tid-live", crate::file_transfer::OFFER_TTL_SECS + 1.0);
+    t.cm.handle_inbound_from_supernode(
+        "SN-A".into(),
+        signed_room_pull(&requester, "tid-live", &me, Some(1)),
+    )
+    .await;
+    let again = harness::drain_ws(&mut sn);
+    assert!(
+        chunks_of(again.clone()) + completes_of(again.clone()) > 0,
+        "the same member is still served"
+    );
+    assert_eq!(revokes_of(again, &requester.public_id()), 0);
+
+    t.cm.handle_inbound_from_supernode(
+        "SN-A".into(),
+        signed_room_pull(&other, "tid-live", &me, None),
+    )
+    .await;
+    let late = harness::drain_ws(&mut sn);
+    assert_eq!(chunks_of(late.clone()) + completes_of(late.clone()), 0);
+    assert_eq!(revokes_of(late, &other.public_id()), 1);
+}
+
+/// A 1:1 resume after the window is still served. A first accept is refused,
+/// and an accept for an id this device never held stays silent.
+#[tokio::test]
+async fn a_direct_resume_continues_after_the_offer_window() {
+    use crate::identity::Identity;
+    use crate::peer_store::PeerRecord;
+    use crate::protocol::SignalingMessage;
+    use serde_json::Value;
+
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-A");
+    let peer = Identity::generate();
+    t.store.write().upsert(PeerRecord {
+        peer_id: peer.peer_id(),
+        identity_pub: peer.public_id(),
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.bin");
+    std::fs::write(&src, vec![7u8; 64]).unwrap();
+    t.cm.test_file_mgr()
+        .offer_file_from_path_with_id("peer", "a.bin", &src, "file", false, Some("tid-direct"))
+        .unwrap();
+
+    // A second accept with the same payload is a replay unless its timestamp
+    // differs. Nudge each one. A refuse addressed to a trusted peer leaves as
+    // EncryptedSignal; open that envelope before looking at the reason.
+    let relay_key = t
+        .identity
+        .derive_pairwise_relay_key(&peer.public_id())
+        .expect("paired relay key");
+    let mut stamp = 0.0f64;
+    let mut accept = |tid: &str, resume: Option<u64>| {
+        stamp += 0.001;
+        let mut msg = SignalingMessage::new(MessageType::FileTransferAccept, peer.public_id());
+        msg.timestamp += stamp;
+        msg.payload
+            .insert("transfer_id".to_owned(), Value::String(tid.to_owned()));
+        if let Some(from) = resume {
+            msg.payload
+                .insert("resume_from".to_owned(), Value::from(from));
+        }
+        harness::sign(&peer, &mut msg);
+        msg
+    };
+    let open = |sent: Vec<SignalingMessage>| {
+        use crate::crypto::{b64url_decode, decrypt_blob};
+        sent.into_iter()
+            .map(|m| {
+                if m.msg_type != MessageType::EncryptedSignal {
+                    return m;
+                }
+                let Some(ct) = m.payload.get("ciphertext").and_then(Value::as_str) else {
+                    return m;
+                };
+                let Ok(raw) = b64url_decode(ct) else {
+                    return m;
+                };
+                let Ok(plain) = decrypt_blob(&relay_key, &raw) else {
+                    return m;
+                };
+                let Ok(text) = std::str::from_utf8(&plain) else {
+                    return m;
+                };
+                SignalingMessage::from_json(text).unwrap_or(m)
+            })
+            .collect::<Vec<_>>()
+    };
+    let kinds = |sent: Vec<SignalingMessage>| {
+        open(sent)
+            .into_iter()
+            .map(|m| m.msg_type)
+            .collect::<Vec<_>>()
+    };
+
+    t.cm.handle_inbound(accept("tid-never", None)).await;
+    assert!(
+        !kinds(harness::drain_ws(&mut sn)).contains(&MessageType::FileTransferError),
+        "an id this device never held stays silent"
+    );
+
+    t.cm.handle_inbound(accept("tid-direct", None)).await;
+    assert!(
+        kinds(harness::drain_ws(&mut sn)).contains(&MessageType::FileTransferChunk),
+        "the first accept starts the send"
+    );
+
+    t.cm.test_file_mgr()
+        .test_backdate_offer("tid-direct", crate::file_transfer::OFFER_TTL_SECS + 1.0);
+    t.cm.handle_inbound(accept("tid-direct", Some(0))).await;
+    let resumed = kinds(harness::drain_ws(&mut sn));
+    assert!(resumed.contains(&MessageType::FileTransferChunk));
+    assert!(!resumed.contains(&MessageType::FileTransferError));
+
+    t.cm.handle_inbound(accept("tid-direct", None)).await;
+    let refused = open(harness::drain_ws(&mut sn));
+    assert!(refused.iter().any(|m| {
+        m.msg_type == MessageType::FileTransferError
+            && m.payload.get("reason").and_then(Value::as_str) == Some("no longer shared")
+    }));
+}
+
 fn offered_files(
     events: &mut tokio::sync::mpsc::Receiver<ConnectionEvent>,
 ) -> Vec<(String, usize)> {

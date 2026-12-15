@@ -1047,6 +1047,7 @@ impl OllamaToolHost {
                     path: path.clone(),
                     transfer_id: transfer_id.clone(),
                     purpose: "file".to_owned(),
+                    offer_ttl_secs: settings.offer_ttl_secs,
                 },
                 json!({ "peer_id": peer_id }),
             ),
@@ -1064,6 +1065,7 @@ impl OllamaToolHost {
                     path: path.clone(),
                     transfer_id: transfer_id.clone(),
                     purpose: "room_file".to_owned(),
+                    offer_ttl_secs: settings.offer_ttl_secs,
                 },
                 json!({ "room_id": room_id, "supernode_id": supernode_id }),
             ),
@@ -2019,6 +2021,7 @@ mod tests {
             path,
             transfer_id,
             purpose,
+            offer_ttl_secs,
         }) = cmds.try_recv()
         else {
             panic!("expected SendFile");
@@ -2026,6 +2029,7 @@ mod tests {
         assert_eq!(peer_id, "hexbob");
         assert_eq!(rel_path, "shot one.png");
         assert_eq!(purpose, "file");
+        assert_eq!(offer_ttl_secs, crate::file_transfer::OFFER_TTL_SECS);
         assert_eq!(v["message_id"], format!("xfer-{transfer_id}"));
 
         let row = host

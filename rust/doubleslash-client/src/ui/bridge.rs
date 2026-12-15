@@ -1273,6 +1273,14 @@ pub mod ffi {
         #[rust_name = "set_room_message_alerts"]
         fn setRoomMessageAlerts(self: Pin<&mut AppBridge>, room_ids_json: &QString);
 
+        /// How long a file this device shares can still be started, in seconds.
+        ///
+        /// Copied onto each offer when the share is queued. A later change
+        /// does not rewrite an offer already out.
+        #[qinvokable]
+        #[rust_name = "set_file_offer_ttl_secs"]
+        fn setFileOfferTtlSecs(self: Pin<&mut AppBridge>, secs: i32);
+
         /// Whether room text is visible in the foreground window.
         #[qinvokable]
         #[rust_name = "set_room_chat_visible"]
@@ -1552,6 +1560,11 @@ pub struct AppBridgeRust {
     ///
     /// Empty until QML pushes the device setting. A room that is absent is muted.
     room_message_alerts: HashSet<String>,
+    /// Advertisement window for the next file this device shares, in seconds.
+    ///
+    /// QML pushes the device setting. [`crate::file_transfer::OFFER_TTL_SECS`]
+    /// until that arrives. Each offer copies the value it sees at send time.
+    file_offer_ttl_secs: f64,
     /// True once `setRoomMessageAlerts` has run with a chat store open. The
     /// first such call publishes stored unread; later additions mark history
     /// read instead.
@@ -1951,6 +1964,7 @@ impl Default for AppBridgeRust {
             current_supernode_id: String::new(),
             current_room_id: String::new(),
             room_message_alerts: HashSet::new(),
+            file_offer_ttl_secs: crate::file_transfer::OFFER_TTL_SECS,
             room_message_alerts_loaded: false,
             room_chat_visible: false,
             direct_chat_visible: false,
@@ -4232,6 +4246,11 @@ impl ffi::AppBridge {
         self.as_mut().apply_room_message_alerts(next);
     }
 
+    fn set_file_offer_ttl_secs(mut self: Pin<&mut Self>, secs: i32) {
+        self.as_mut().rust_mut().file_offer_ttl_secs =
+            crate::file_transfer::clamp_offer_ttl_secs(secs as f64);
+    }
+
     fn set_room_chat_visible(mut self: Pin<&mut Self>, visible: bool) {
         self.as_mut().rust_mut().room_chat_visible = visible;
         let room_id = self.rust().current_room_id.clone();
@@ -5854,6 +5873,7 @@ impl ffi::AppBridge {
         // Same as the room path: our own bubble is keyed by the transfer id so
         // deleting it can revoke the offer before the peer accepts.
         let transfer_id = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
+        let offer_ttl_secs = self.rust().file_offer_ttl_secs;
         let sent = match self.rust().conn_cmd_tx {
             Some(ref tx) => tx
                 .try_send(ConnectionCommand::SendFile {
@@ -5862,6 +5882,7 @@ impl ffi::AppBridge {
                     path: path_str.clone(),
                     transfer_id: transfer_id.clone(),
                     purpose: "file".to_owned(),
+                    offer_ttl_secs,
                 })
                 .is_ok(),
             None => false,
@@ -5932,7 +5953,7 @@ impl ffi::AppBridge {
     }
 
     fn send_room_file(mut self: Pin<&mut Self>, file_url: &QString) {
-        let (sn, rid, handle, sender_id, chat_store_opt) = {
+        let (sn, rid, handle, sender_id, chat_store_opt, offer_ttl_secs) = {
             let r = self.rust();
             let sn = r.current_supernode_id.clone();
             let rid = r.current_room_id.clone();
@@ -5946,7 +5967,8 @@ impl ffi::AppBridge {
                 .unwrap_or_default();
             let sender_id = r.my_public_id.clone();
             let cs = r.chat_store.clone();
-            (sn, rid, handle, sender_id, cs)
+            let offer_ttl_secs = r.file_offer_ttl_secs;
+            (sn, rid, handle, sender_id, cs, offer_ttl_secs)
         };
         if sn.is_empty() || rid.is_empty() {
             return;
@@ -5991,6 +6013,7 @@ impl ffi::AppBridge {
                     path: path_str.clone(),
                     transfer_id: transfer_id.clone(),
                     purpose: "room_file".to_owned(),
+                    offer_ttl_secs,
                 })
                 .is_ok(),
             None => false,

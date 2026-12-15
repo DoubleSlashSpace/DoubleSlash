@@ -280,6 +280,7 @@ fun AppRoot(viewModel: AppViewModel) {
                     onSetTheme = viewModel::setTheme,
                     onSetFontScale = viewModel::setFontScalePercent,
                     onSetTimeFormat = viewModel::setTimeFormat,
+                    onSetFileOfferTtl = viewModel::setFileOfferTtlSecs,
                     onSetAvatarConfig = viewModel::setAvatarConfig,
                     onPreviewAvatar = viewModel::previewAvatar,
                     onPurgeHistory = viewModel::purgeChatHistory,
@@ -2822,6 +2823,7 @@ private fun SettingsScreen(
     onSetTheme: (String) -> Unit,
     onSetFontScale: (Int) -> Unit,
     onSetTimeFormat: (String) -> Unit,
+    onSetFileOfferTtl: (Int) -> Unit,
     onSetAvatarConfig: (String) -> Unit,
     onPreviewAvatar: suspend (String) -> AvatarArt?,
     onPurgeHistory: () -> Unit,
@@ -3118,6 +3120,33 @@ private fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+
+            // ── Files ─────────────────────────────────────────────────────
+            SectionTitle("Files")
+            Text(
+                "Files you share stay available for this long. A download that is already moving keeps going while it makes progress, and stops after an hour with none. Deleting the message withdraws the file.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            AppSettings.FILE_OFFER_TTL_CHOICES.forEach { (secs, label) ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSetFileOfferTtl(secs) }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = state.prefs.fileOfferTtlSecs == secs,
+                        onClick = { onSetFileOfferTtl(secs) },
+                    )
+                    Text(label, modifier = Modifier.padding(start = 8.dp))
                 }
             }
 

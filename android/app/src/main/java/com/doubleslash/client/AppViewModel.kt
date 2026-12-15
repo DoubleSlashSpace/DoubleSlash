@@ -973,6 +973,8 @@ data class Prefs(
     val fontScalePercent: Int = 0,
     /** Chat date and time layout. Same ids as the desktop. Not part of [skin]. */
     val timeFormat: String = DateTimeFormats.DEFAULT,
+    /** How long a file this device shares can still be started, in seconds. */
+    val fileOfferTtlSecs: Int = AppSettings.FILE_OFFER_TTL_DEFAULT_SECS,
     val inputGain: Int = 100,
     val outputGain: Int = 100,
     val noiseStrength: Int = 2,
@@ -1237,6 +1239,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(prefs = it.prefs.copy(timeFormat = settings.timeFormat)) }
     }
 
+    /** How long a file this device shares can still be started. Other numbers become one hour. */
+    fun setFileOfferTtlSecs(secs: Int) {
+        settings.fileOfferTtlSecs = secs
+        _state.update { it.copy(prefs = it.prefs.copy(fileOfferTtlSecs = settings.fileOfferTtlSecs)) }
+    }
+
     /** Apply and keep a skin (portable JSON, or "" for the built-in palette). */
     fun setSkin(skin: String) {
         settings.skin = skin
@@ -1463,6 +1471,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         skin = settings.skin,
         fontScalePercent = settings.fontScalePercent,
         timeFormat = settings.timeFormat,
+        fileOfferTtlSecs = settings.fileOfferTtlSecs,
         inputGain = settings.inputGain,
         outputGain = settings.outputGain,
         noiseStrength = settings.noiseStrength,
@@ -1760,6 +1769,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 put("peer_id", peer.peerId)
                 put("path", staged.path)
                 put("rel_path", staged.displayName)
+                put("offer_ttl_secs", settings.fileOfferTtlSecs)
             }
             // A send the core could not queue is still recorded, as failed,
             // so reload either way and show the bubble in its true state.
@@ -1791,6 +1801,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 put("room_id", room.roomId)
                 put("path", staged.path)
                 put("rel_path", staged.displayName)
+                put("offer_ttl_secs", settings.fileOfferTtlSecs)
             }
             // Same contract as sendRoomChat: the core records our own offer in
             // the room history, and the supernode never echoes it back to us,
