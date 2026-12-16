@@ -54,8 +54,9 @@ installed Store package are still open:
   form exited in under a second and logged that it handed the invite to that
   window. The open window started accepting it. The handshake did not finish:
   the sender was already connected, and a new direct dial is skipped in that
-  case, so the handshake is never sent. Both cases on a Store package that
-  contains this build are still open. Launching that unpackaged build rewrote
+  case, so the handshake was never sent. The client now sends it on the open
+  session (manager test only); retest the second launch live. Both cases on a
+  Store package that contains this build are still open. Launching that unpackaged build rewrote
   the HKCU `doubleslash` and `d` commands to itself; they were put back to the
   nightly exe. The same-profile lock, Store holding it and
   the nightly refused with "DoubleSlash is already running for this identity.",

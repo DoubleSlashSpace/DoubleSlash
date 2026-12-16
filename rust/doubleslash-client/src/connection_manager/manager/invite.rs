@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use crate::protocol::{MessageType, SignalingMessage};
 
 use super::super::events::ConnectionEvent;
-use super::super::internal::{PendingInvite, INVITE_REJECT_GRACE};
+use super::super::internal::{PeerConnectionState, PendingInvite, INVITE_REJECT_GRACE};
 use super::ConnectionManager;
 
 use super::{parse_quic_lan_hint, unix_now_f64, unix_now_secs};
@@ -808,8 +808,25 @@ impl ConnectionManager {
             // completes even if LAN QUIC is firewalled, wrong, or missing. The
             // supernode indexes sockets by identity public_id, so the target is
             // inviter_identity_pub — not the hex peer_id used for QUIC sessions.
+            //
+            // A direct session that is already up is used as it is. A dial is
+            // skipped while one exists, and `QuicConnected`, which sends the
+            // pending INITs, does not fire again for it, so without this the
+            // INIT would leave only through a supernode, if one is connected.
             let mut attempted = false;
-            if let Some((host, port)) = parse_quic_lan_hint(&lan_hint) {
+            let direct_up = self
+                .peers
+                .get(&inviter_peer_id)
+                .is_some_and(|peer| peer.state == PeerConnectionState::Connected);
+            if direct_up {
+                info!(
+                    "Peer invite: sending InviteHandshakeInit on the open QUIC session to {}",
+                    &inviter_peer_id[..8.min(inviter_peer_id.len())]
+                );
+                self.send_pending_invite_inits_for_peer(&inviter_peer_id)
+                    .await;
+                attempted = true;
+            } else if let Some((host, port)) = parse_quic_lan_hint(&lan_hint) {
                 self.connect_direct_quic(&inviter_peer_id, &host, port)
                     .await;
                 attempted = true;
@@ -1096,6 +1113,32 @@ mod tests {
                 .all(|m| m.msg_type != MessageType::InviteHandshakeReject),
             "a trusted peer is not refused"
         );
+    }
+
+    #[tokio::test]
+    async fn an_invite_from_a_peer_already_connected_goes_out_on_that_session() {
+        use super::super::super::internal::PeerOutbound;
+        use doubleslash_features::channel_frame;
+
+        let inviter = client();
+        let mut joiner = client();
+        // No supernode in common: the open direct session is the only path.
+        joiner.manager.supernodes.clear();
+        let mut direct = joiner
+            .manager
+            .test_add_peer_session(&inviter.manager.identity.peer_id());
+        let url = forged_invite(&inviter);
+
+        joiner.manager.handle_accept_invite(url).await;
+
+        let Ok(PeerOutbound::Reliable(frame)) = direct.try_recv() else {
+            panic!("the INIT must go out on the open session");
+        };
+        let (_, body) = channel_frame::decode_frame(&frame).unwrap();
+        let init = SignalingMessage::from_json(std::str::from_utf8(body).unwrap()).unwrap();
+        assert_eq!(init.msg_type, MessageType::InviteHandshakeInit);
+        assert_eq!(init.payload["invite_id"], "made-up-by-the-joiner");
+        assert_eq!(invite_failures(&mut joiner), 0, "nothing reports a failure");
     }
 
     #[tokio::test]
