@@ -34,33 +34,19 @@ checks that the package installs, launches and meets policy. It does not run
 two-party flows or follow a profile across updates. These checks on an
 installed Store package are still open:
 
-- **Invite activation.** Open a `doubleslash://` invite from a browser with the
-  app closed (cold start, unlock, then the invite is acted on) and with it
-  running (the link reaches the running window and the second process exits,
-  keeping the profile lock). Repeat with the portable/GitHub build also
-  installed: it registers the same scheme in the registry, the package through
-  its manifest, and which one Windows opens has to be checked on that machine.
-  On 2026-12-13, with Store `1.0.546.0` running and the nightly of the same
-  version installed, `doubleslash://activation-probe` started a second Store
-  process (`WindowsApps\...\DoubleSlash.exe`). The nightly's HKCU command was
-  not used. The second process logged the quiet exit and the running window
-  did not receive the URL: that build drops a link when the profile is already
-  open. The current tree hands an invite to the running window and keeps a
-  cold-start invite until unlock. On 2026-12-13 a debug build of that tree,
-  on a throwaway profile, opened with the invite on its command line, held it
-  through creating the identity, then accepted it: the handshake completed and
-  the direct connection came up. The installed Store app stayed on its own
-  profile. With that window still open, a second launch of the same invite
-  form exited in under a second and logged that it handed the invite to that
-  window. The open window started accepting it. The handshake did not finish:
-  the sender was already connected, and a new direct dial is skipped in that
-  case, so the handshake was never sent. The client now sends it on the open
-  session (manager test only); retest the second launch live. Both cases on a
-  Store package that contains this build are still open. Launching that unpackaged build rewrote
-  the HKCU `doubleslash` and `d` commands to itself; they were put back to the
-  nightly exe. The same-profile lock, Store holding it and
-  the nightly refused with "DoubleSlash is already running for this identity.",
-  passed the same day.
+- **Invite activation.** The portable client passed both cases on 2026-12-16
+  against a headless inviter
+  ([`invite_handoff_live`](rust/doubleslash-client/examples/invite_handoff_live.rs);
+  [result](docs/ACCEPTANCE.md#results)): a cold start accepted the invite from
+  its command line after unlock, and a second launch while the window was open
+  and directly connected to the inviter exited in 0.06 s while the window sent
+  the handshake on the open session. Still open on an installed Store package
+  that contains this build: open a `doubleslash://` invite from a browser with
+  the app closed and with it running. The portable build registers the same
+  scheme in HKCU and the package through its manifest. With both installed,
+  Store `1.0.546.0` took `doubleslash://` on 2026-12-13, so check which one
+  Windows opens on that machine. Launching an unpackaged build rewrites the
+  HKCU `doubleslash` and `d` commands to itself.
 - **Profile across update and reinstall.** The profile, `settings.json` and
   keyring entries live outside the package's virtualised `AppData` and
   registry, so they should survive. Confirm that a Store update delivered while
