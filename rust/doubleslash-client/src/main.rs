@@ -12,7 +12,9 @@
 #![cfg_attr(all(windows, not(feature = "console")), windows_subsystem = "windows")]
 // Shared by both entry points.
 use doubleslash_client::{logging, platform};
-use tracing::{error, info};
+use tracing::error;
+#[cfg(not(feature = "qt-ui"))]
+use tracing::info;
 
 #[cfg(feature = "webengine")]
 use doubleslash_client::ui;
@@ -101,6 +103,15 @@ fn run_qt_ui() {
         fn doubleslash_qml_post_load_check(engine: *mut std::ffi::c_void);
     }
 
+    // One process per identity. A second launch of this profile exits before
+    // any window is created. A d:// or doubleslash:// open stays quiet; any
+    // other second launch is told this identity is already running.
+    if platform::should_exit_as_duplicate_instance() {
+        std::process::exit(0);
+    }
+    // Only now is the log ours to empty: a duplicate leaves the owner's alone.
+    logging::begin_session();
+
     // On HiDPI displays set QT_SCALE_FACTOR before Qt is initialised so
     // Material controls render at desktop-compact sizes.
     maybe_apply_hidpi_scale();
@@ -115,13 +126,6 @@ fn run_qt_ui() {
     #[cfg(target_os = "windows")]
     extern "C" {
         fn doubleslash_set_app_icon();
-    }
-
-    // One process per identity. A second launch of this profile exits before
-    // any window is created. A d:// or doubleslash:// open stays quiet; any
-    // other second launch is told this identity is already running.
-    if platform::should_exit_as_duplicate_instance() {
-        std::process::exit(0);
     }
 
     // Register the doubleslash:// URL scheme BEFORE QGuiApplication is
@@ -189,11 +193,6 @@ fn main() {
     // reloadable via the Settings toggle; an explicit RUST_LOG always wins.
     logging::init(logging::load_debug_logging_setting());
 
-    info!(
-        "doubleslash-client {} starting",
-        env!("DOUBLESLASH_VERSION")
-    );
-
     // Qt UI path: AppBridge handles identity unlock and tokio startup.
     // After exec() returns (last window closed), terminate the process.
     // Background tokio tasks and the PTT polling thread do not automatically
@@ -244,6 +243,7 @@ async fn headless_main() {
         eprintln!("{}", platform::IDENTITY_ALREADY_RUNNING);
         std::process::exit(1);
     }
+    logging::begin_session();
     activation::note_launch_invite();
 
     // ------------------------------------------------------------------

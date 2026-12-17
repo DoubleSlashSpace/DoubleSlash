@@ -45,20 +45,49 @@ impl<'a> MakeWriter<'a> for FileWriter {
     }
 }
 
-/// Open (truncate) the per-session log file. Returns `None` if it can't be
+/// Open the profile's log file for appending. Returns `None` if it can't be
 /// created — logging then falls back to stdout only.
+///
+/// Opening does not truncate: a second launch of a running profile exits
+/// after handing its invite over, and truncating here wiped the running
+/// window's log. Every writer appends, so the duplicate's few lines land at
+/// the end of that log, and the running process keeps writing at the end
+/// after [`begin_session`] empties the file, instead of past a gap.
 fn open_log_file() -> Option<FileWriter> {
     let path = log_file_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = std::fs::OpenOptions::new()
+    let file = open_append(&path).ok()?;
+    Some(FileWriter(Arc::new(Mutex::new(file))))
+}
+
+fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
+        .append(true)
+        .open(path)
+}
+
+/// Empty `path` through a handle of its own. Append handles already open on
+/// it keep writing, from the new end.
+fn empty_file(path: &std::path::Path) {
+    let _ = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
-        .open(&path)
-        .ok()?;
-    Some(FileWriter(Arc::new(Mutex::new(file))))
+        .open(path);
+}
+
+/// Start this process's session log: empty the profile's log file and record
+/// the version. Call once this process has claimed the profile, never before:
+/// a process that is about to exit as a duplicate must leave the running
+/// owner's log alone.
+pub fn begin_session() {
+    empty_file(&log_file_path());
+    tracing::info!(
+        "doubleslash-client {} starting",
+        env!("DOUBLESLASH_VERSION")
+    );
 }
 
 /// Build the active filter. `RUST_LOG` (if set) takes precedence over the
@@ -114,4 +143,36 @@ pub fn load_debug_logging_setting() -> bool {
         .ok()
         .and_then(|v| v.get("debug_logging").and_then(|b| b.as_bool()))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{empty_file, open_append};
+    use std::io::Write;
+
+    #[test]
+    fn a_duplicate_appends_and_the_owner_writes_on_after_its_session_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doubleslash-client.log");
+        let mut owner = open_append(&path).unwrap();
+        owner
+            .write_all(b"stale line from an earlier run\n")
+            .unwrap();
+        empty_file(&path);
+        owner.write_all(b"owner 1\n").unwrap();
+
+        // A second launch opens the same log, adds its line and exits.
+        let mut duplicate = open_append(&path).unwrap();
+        duplicate
+            .write_all(b"duplicate handed the invite over\n")
+            .unwrap();
+        drop(duplicate);
+        owner.write_all(b"owner 2\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "owner 1\nduplicate handed the invite over\nowner 2\n",
+            "nothing lost, overwritten or padded with NULs"
+        );
+    }
 }
