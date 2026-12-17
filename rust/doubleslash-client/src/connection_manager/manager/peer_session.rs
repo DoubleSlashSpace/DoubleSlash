@@ -352,8 +352,11 @@ impl ConnectionManager {
         let voice_hold = Arc::clone(&self.voice_hold);
 
         tokio::spawn(async move {
-            // Quinn server_name is arbitrary for self-signed certs; we verify by peer_id.
-            let connecting = match endpoint.connect(addr, "doubleslash") {
+            // The name tells our verifier which identity we expect, so a
+            // device certificate for anyone else fails inside the handshake;
+            // the rest is checked by peer_id below.
+            let server_name = quic_tls::server_name_for_peer(&peer_id_owned);
+            let connecting = match endpoint.connect(addr, &server_name) {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("QUIC connect init to {addr} failed: {e}");

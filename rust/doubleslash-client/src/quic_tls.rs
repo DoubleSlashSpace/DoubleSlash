@@ -113,6 +113,10 @@ fn make_quic_endpoint_tuned(
             .with_client_auth_cert(cert_chain, key_der)
             .map_err(|e| anyhow::anyhow!("Client cert: {e}"))?;
         cfg.alpn_protocols = vec![ALPN.to_vec()];
+        // The server name can name the peer being dialed (see
+        // [`server_name_for_peer`]); it is for our own verifier, never sent.
+        // No server here selects a certificate by name.
+        cfg.enable_sni = false;
         cfg
     };
 
@@ -205,6 +209,49 @@ pub(crate) fn quic_socket_addr(
         Ok(ip) => Ok(SocketAddr::new(ip, port)),
         Err(_) => format!("{host}:{port}").parse(),
     }
+}
+
+/// TLS server name when no particular peer is expected.
+pub const GENERIC_SERVER_NAME: &str = "doubleslash";
+
+/// Suffix of a server name that names the peer a dial expects.
+const PEER_NAME_SUFFIX: &str = "peer.doubleslash";
+
+/// TLS server name for a direct dial to `peer_id` (`hex(sha256(identity))`).
+///
+/// The verifier then refuses, inside the handshake, a certificate with a
+/// device claim for a different identity. Refusing after the handshake is too
+/// late: the other side has already registered the connection, and if it was
+/// connected to us it replaces that live session with this one, which we then
+/// close. That happens whenever a stale contact's stored address now belongs
+/// to someone else we are talking to. A DNS label holds at most 63 bytes, so
+/// the 64 hex digits are split in two labels. Any other id gets the generic
+/// name and the old after-handshake check.
+pub fn server_name_for_peer(peer_id: &str) -> String {
+    if peer_id.len() == 64 && peer_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let peer_id = peer_id.to_ascii_lowercase();
+        format!("{}.{}.{PEER_NAME_SUFFIX}", &peer_id[..32], &peer_id[32..])
+    } else {
+        GENERIC_SERVER_NAME.to_owned()
+    }
+}
+
+/// The peer id a [`server_name_for_peer`] name expects, if it is one.
+fn expected_peer_id(server_name: &rustls::pki_types::ServerName<'_>) -> Option<String> {
+    let rustls::pki_types::ServerName::DnsName(name) = server_name else {
+        return None;
+    };
+    let name = name.as_ref().to_ascii_lowercase();
+    let (first, rest) = name.split_once('.')?;
+    let (second, suffix) = rest.split_once('.')?;
+    (suffix == PEER_NAME_SUFFIX
+        && first.len() == 32
+        && second.len() == 32
+        && first
+            .bytes()
+            .chain(second.bytes())
+            .all(|b| b.is_ascii_hexdigit()))
+    .then(|| format!("{first}{second}"))
 }
 
 /// Derive `peer_id` from raw Ed25519 public key bytes: `hex(sha256(pub_bytes))`.
@@ -334,12 +381,29 @@ struct AcceptAnyCert;
 impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // A device certificate for another identity is the case the dialer
+        // already closes after the handshake; refuse it here, before the
+        // other side counts the connection as established. A certificate
+        // without a device claim keeps the after-handshake path, which
+        // waits for the signed invite handshake.
+        if let Some(expected) = expected_peer_id(server_name) {
+            if device_from_cert_der(end_entity).is_some() {
+                let actual = cn_from_cert_der(end_entity)
+                    .and_then(|cn| hex::decode(cn).ok())
+                    .map(|identity| peer_id_from_pub_bytes(&identity));
+                if actual.as_deref() != Some(expected.as_str()) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidForName,
+                    ));
+                }
+            }
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -762,6 +826,84 @@ mod tests {
         }
         desktop.close(0u32.into(), b"test complete");
         phone.close(0u32.into(), b"test complete");
+    }
+
+    #[test]
+    fn a_peer_server_name_round_trips_and_other_ids_stay_generic() {
+        let id = peer_id_from_pub_bytes(&[7; 32]);
+        let name = server_name_for_peer(&id);
+        let parsed = rustls::pki_types::ServerName::try_from(name.as_str()).unwrap();
+        assert_eq!(expected_peer_id(&parsed), Some(id));
+        for other in ["", "abc", "SwuHKTKE", &"g".repeat(64)] {
+            assert_eq!(server_name_for_peer(other), GENERIC_SERVER_NAME);
+        }
+        let generic = rustls::pki_types::ServerName::try_from(GENERIC_SERVER_NAME).unwrap();
+        assert_eq!(expected_peer_id(&generic), None);
+    }
+
+    /// Dial `server` naming `expected`; return whether the client and the
+    /// server each ended up with an established connection.
+    async fn dial_expecting(
+        server: &quinn::Endpoint,
+        client: &quinn::Endpoint,
+        expected: &str,
+    ) -> (bool, bool) {
+        let address =
+            std::net::SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
+        let connect = client
+            .connect(address, &server_name_for_peer(expected))
+            .unwrap();
+        let accept = async {
+            match server.accept().await {
+                Some(incoming) => incoming.await.ok(),
+                None => None,
+            }
+        };
+        let (client_side, server_side) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, accept)
+        })
+        .await
+        .unwrap();
+        (client_side.is_ok(), server_side.is_some())
+    }
+
+    /// A stored address that now belongs to someone else must not cost that
+    /// someone their live session with us: the other side may not count the
+    /// misdirected connection as established, or it replaces the live one.
+    #[tokio::test]
+    async fn a_dial_expecting_another_identity_fails_before_the_server_counts_it() {
+        let answering = SigningKey::from_bytes(&[61; 32]);
+        let server =
+            make_quic_endpoint_with_device(&answering, 0, Some(DeviceId([1; 32]))).unwrap();
+        let client = make_quic_endpoint_with_device(
+            &SigningKey::from_bytes(&[62; 32]),
+            0,
+            Some(DeviceId([2; 32])),
+        )
+        .unwrap();
+        let stale =
+            peer_id_from_pub_bytes(SigningKey::from_bytes(&[63; 32]).verifying_key().as_bytes());
+        assert_eq!(
+            dial_expecting(&server, &client, &stale).await,
+            (false, false)
+        );
+
+        let right = peer_id_from_pub_bytes(answering.verifying_key().as_bytes());
+        assert_eq!(dial_expecting(&server, &client, &right).await, (true, true));
+        server.close(0u32.into(), b"test complete");
+        client.close(0u32.into(), b"test complete");
+    }
+
+    /// Without a device claim the dialer keeps waiting for the signed invite
+    /// handshake, as before.
+    #[tokio::test]
+    async fn a_certificate_without_a_device_claim_still_connects_to_a_mismatched_dial() {
+        let server = make_quic_endpoint(&SigningKey::from_bytes(&[64; 32]), 0).unwrap();
+        let client = make_quic_endpoint(&SigningKey::from_bytes(&[65; 32]), 0).unwrap();
+        let other = peer_id_from_pub_bytes(&[66; 32]);
+        assert_eq!(dial_expecting(&server, &client, &other).await, (true, true));
+        server.close(0u32.into(), b"test complete");
+        client.close(0u32.into(), b"test complete");
     }
 
     #[tokio::test]
