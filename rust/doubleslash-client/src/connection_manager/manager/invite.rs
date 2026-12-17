@@ -832,8 +832,12 @@ impl ConnectionManager {
                 attempted = true;
             }
 
+            // With the direct session up, a relay copy adds nothing: signaling
+            // to the inviter prefers that session, so it would only be a second
+            // INIT on it, answered by a second ACCEPT for an invite already
+            // settled.
             let supernode_available = self.supernodes.values().any(|sn| sn.connected);
-            if supernode_available {
+            if supernode_available && !direct_up {
                 if let Some(pending) = self.pending_invites.get(&invite_id).cloned() {
                     // Same INIT shape as the post-QUIC path, but targeted at the
                     // inviter's identity public_id so the supernode can relay it.
@@ -1139,6 +1143,34 @@ mod tests {
         assert_eq!(init.msg_type, MessageType::InviteHandshakeInit);
         assert_eq!(init.payload["invite_id"], "made-up-by-the-joiner");
         assert_eq!(invite_failures(&mut joiner), 0, "nothing reports a failure");
+    }
+
+    #[tokio::test]
+    async fn an_open_session_carries_the_only_init_even_with_a_supernode_up() {
+        use super::super::super::internal::PeerOutbound;
+        use doubleslash_features::channel_frame;
+
+        let inviter = client();
+        let mut joiner = client();
+        assert!(joiner.manager.supernodes.values().any(|sn| sn.connected));
+        let mut direct = joiner
+            .manager
+            .test_add_peer_session(&inviter.manager.identity.peer_id());
+        let url = forged_invite(&inviter);
+
+        joiner.manager.handle_accept_invite(url).await;
+
+        let mut inits = 0;
+        while let Ok(PeerOutbound::Reliable(frame)) = direct.try_recv() {
+            let (_, body) = channel_frame::decode_frame(&frame).unwrap();
+            let msg = SignalingMessage::from_json(std::str::from_utf8(body).unwrap()).unwrap();
+            inits += usize::from(msg.msg_type == MessageType::InviteHandshakeInit);
+        }
+        inits += drain(&mut joiner)
+            .iter()
+            .filter(|m| m.msg_type == MessageType::InviteHandshakeInit)
+            .count();
+        assert_eq!(inits, 1, "one INIT, on the open session");
     }
 
     #[tokio::test]
