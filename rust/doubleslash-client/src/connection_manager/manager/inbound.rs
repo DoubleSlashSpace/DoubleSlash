@@ -828,6 +828,8 @@ impl ConnectionManager {
                     self.failover_pending_room = None;
                     self.current_supernode_id = msg.sender.clone();
                     self.current_room_id = room_id.clone();
+                    self.leave_other_failover_nodes(&asked, &msg.sender, &room_id)
+                        .await;
                     // The room is confirmed resumed here, so disarm rejoins for
                     // the nodes we asked — including the one we failed over
                     // *from*. Otherwise, when that node restarts (fresh and

@@ -508,6 +508,32 @@ impl ConnectionManager {
         }
     }
 
+    /// Leave `room_id` on every node a failover asked except `kept`.
+    ///
+    /// The fan-out joins on every live sibling at once, and any sibling holding
+    /// the room accepts. Left joined there, we stayed in the room on several
+    /// nodes and received each frame once from each of them. Every sibling
+    /// reports its members to the rest of the cluster, so leaving the extra
+    /// ones is no departure for the others: we are still on `kept`. A leave
+    /// sent on the same session as the join is handled after it, and a node
+    /// that refused or never got the join ignores it.
+    pub(super) async fn leave_other_failover_nodes(
+        &mut self,
+        asked: &HashSet<String>,
+        kept: &str,
+        room_id: &str,
+    ) {
+        let extra: Vec<String> = asked
+            .iter()
+            .filter(|node| !Self::same_node(node, kept))
+            .filter(|node| self.supernodes.get(*node).is_some_and(|s| s.connected))
+            .cloned()
+            .collect();
+        for node in extra {
+            self.send_room_leave(&node, room_id).await;
+        }
+    }
+
     /// Pad-tolerant node id compare. Two empty ids do not match.
     pub(super) fn same_node(a: &str, b: &str) -> bool {
         !a.is_empty() && (a == b || a.trim_end_matches('=') == b.trim_end_matches('='))
@@ -3539,6 +3565,62 @@ mod failover_tests {
         assert!(manager.failover_pending_room.is_none());
         assert!(manager.failover_confirm_from.is_empty());
         assert_eq!(failed_over(&mut events), vec![(live, ROOM.to_owned())]);
+    }
+
+    fn sent_types(
+        rx: &mut mpsc::Receiver<tokio_tungstenite::tungstenite::Message>,
+    ) -> Vec<(MessageType, String)> {
+        let mut out = Vec::new();
+        while let Ok(tokio_tungstenite::tungstenite::Message::Text(text)) = rx.try_recv() {
+            if let Ok(msg) = serde_json::from_str::<SignalingMessage>(&text) {
+                let room = msg
+                    .payload
+                    .get("room_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                out.push((msg.msg_type, room));
+            }
+        }
+        out
+    }
+
+    /// Both siblings take the fan-out join. The one that answers first keeps
+    /// the room and the other is left, or we hear every frame twice.
+    #[tokio::test]
+    async fn a_confirmed_failover_leaves_the_other_siblings_it_asked() {
+        let (_profile, mut manager, _events) = open_manager();
+        let first_id = Arc::new(Identity::generate());
+        let lost = "node-lost".to_owned();
+        let first = bare(&first_id);
+        let second = bare(&Identity::generate());
+        let _lost_rx = manager.test_add_supernode_session(&lost);
+        let mut first_rx = manager.test_add_supernode_session(&first);
+        let mut second_rx = manager.test_add_supernode_session(&second);
+        manager.record_cluster_members(&lost, &[member(&first), member(&second)]);
+        manager.test_set_room(&lost, ROOM);
+        manager.maybe_failover_to_cluster(&lost, ROOM).await;
+        for rx in [&mut first_rx, &mut second_rx] {
+            assert!(
+                sent_types(rx).contains(&(MessageType::SfuJoin, ROOM.to_owned())),
+                "the fan-out joins on every live sibling"
+            );
+        }
+
+        manager
+            .handle_inbound_from_supernode(first.clone(), members_from(&first_id, ROOM))
+            .await;
+        assert_eq!(manager.test_current_room(), (first, ROOM.to_owned()));
+        assert!(
+            sent_types(&mut second_rx).contains(&(MessageType::SfuLeave, ROOM.to_owned())),
+            "the sibling that did not answer first is left"
+        );
+        assert!(
+            !sent_types(&mut first_rx)
+                .iter()
+                .any(|(ty, _)| *ty == MessageType::SfuLeave),
+            "the room stays on the sibling that kept it"
+        );
     }
 
     #[tokio::test]

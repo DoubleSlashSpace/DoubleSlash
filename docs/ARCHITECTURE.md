@@ -348,13 +348,19 @@ Space Layer 2 cryptography.
 Clusters link nodes through an including-self roster, authenticated QUIC and
 signed control. Clients verify the trusted node's signed roster before using
 sibling failover routes. Links carry the existence and certificates of rooms in
-use, Space roots, peer trust and opaque room/game frames; private-room allowed sets are not replicated. Copies
+use, Space roots, peer trust, opaque room/game frames and each node's own room
+members; private-room allowed sets are not replicated. Every node adds its
+siblings' members to the member list it sends its own clients, so a member that
+fails over to a sibling stays in the room, and its keying, for the rest. A node
+announces the rooms it has members in as soon as that set changes. Copies
 are deduplicated and never re-replicated. Room video stays an opaque datagram
 for room endpoints watching that sender, without a WebSocket media wrapper.
 
 The UI groups a cluster under its representative node; unrelated nodes remain
 separate. Routing chooses a live host in the relevant cluster. Voice leave goes
 to every connected member because a prior join can remain on another sibling.
+A failover joins every live sibling at once and then leaves all but the one
+that answered first.
 Only transient `room_absent` denials have bounded retry; other denials surface
 immediately.
 

@@ -1303,31 +1303,85 @@ impl SupernodeState {
     /// so a text-only subscriber is sealed the room key and can send *and* read
     /// room chat without ever joining voice. Sent to every chat recipient so all
     /// of them compute the same keyer over the same set.
+    ///
+    /// This node's own change is also sent to its cluster siblings, which add
+    /// it to what they tell their members.
     fn broadcast_sfu_members(&self, room_id: &str) {
-        let Some(ref sfu) = self.sfu else {
+        let Some(local) = self.local_room_members(room_id) else {
             return;
         };
-        let (members, chat_members, devices) = {
-            let s = sfu.read();
-            let members = s
-                .get_room(room_id)
-                .map(|r| r.participant_ids())
-                .unwrap_or_default();
-            let devices = s
-                .get_room(room_id)
-                .map(|room| room.device_roster())
-                .unwrap_or_default();
-            (members, s.get_chat_recipients(room_id), devices)
-        };
-        let payload = json!({
-            "room_id": room_id,
-            "members": members,
-            "chat_members": chat_members,
-            "devices": devices,
-        });
-        for peer in &chat_members {
+        if let Some(link) = self.cluster_link.read().clone() {
+            link.publish_room_members(local.clone());
+            link.announce_subscriptions();
+        }
+        self.send_sfu_members_locally(local);
+    }
+
+    /// A sibling's members of `room_id` changed: tell our own members. Our
+    /// roster did not change, so nothing goes back to the cluster.
+    fn announce_cluster_room_members(&self, room_id: &str) {
+        if let Some(local) = self.local_room_members(room_id) {
+            self.send_sfu_members_locally(local);
+        }
+    }
+
+    fn send_sfu_members_locally(&self, local: cluster_link::RoomMembersSnapshot) {
+        let recipients = local.chat_members.clone();
+        let payload = self.sfu_members_payload(local);
+        for peer in &recipients {
             self.send_signed(peer, MessageType::SfuMembers, payload.clone());
         }
+    }
+
+    /// The peers attached to this node in `room_id`. Empty when the room is
+    /// gone here; `None` only on a node without an SFU.
+    fn local_room_members(&self, room_id: &str) -> Option<cluster_link::RoomMembersSnapshot> {
+        let sfu = self.sfu.as_ref()?.read();
+        let room = sfu.get_room(room_id);
+        Some(cluster_link::RoomMembersSnapshot {
+            room_id: room_id.to_owned(),
+            members: room.map(|r| r.participant_ids()).unwrap_or_default(),
+            chat_members: sfu.get_chat_recipients(room_id),
+            devices: room.map(|r| r.device_roster()).unwrap_or_default(),
+        })
+    }
+
+    /// Every room with anyone attached here, for the cluster's periodic
+    /// member roster.
+    fn local_rooms_members(&self) -> Vec<cluster_link::RoomMembersSnapshot> {
+        let Some(ref sfu) = self.sfu else {
+            return Vec::new();
+        };
+        let room_ids = sfu.read().subscribed_room_ids();
+        room_ids
+            .iter()
+            .filter_map(|room_id| self.local_room_members(room_id))
+            .filter(|room| !room.chat_members.is_empty())
+            .collect()
+    }
+
+    /// The `SfuMembers` payload for one room: this node's members plus every
+    /// linked sibling's.
+    ///
+    /// A node lists only the peers attached to it, but a client keys the room
+    /// over everyone in it. Without the siblings, a member that moved to
+    /// another node vanished from the room for everyone left behind: they
+    /// rotated the key away from it and refused the key it minted, and it
+    /// heard nothing more for the rest of the call.
+    fn sfu_members_payload(&self, local: cluster_link::RoomMembersSnapshot) -> serde_json::Value {
+        let remote = self
+            .cluster_link
+            .read()
+            .clone()
+            .map(|link| link.remote_room_members(&local.room_id))
+            .unwrap_or_default();
+        let merged = merge_room_members(local, remote);
+        json!({
+            "room_id": merged.room_id,
+            "members": merged.members,
+            "chat_members": merged.chat_members,
+            "devices": merged.devices,
+        })
     }
 
     /// Build the JSON payload for `SUPERNODE_INFO`. Always includes the
@@ -2421,6 +2475,48 @@ fn file_frame_endpoints(
         .collect()
 }
 
+/// This node's members of a room plus its siblings'. Ids compare without
+/// base64 padding, and this node's spelling and device entry win.
+fn merge_room_members(
+    local: cluster_link::RoomMembersSnapshot,
+    remote: Vec<cluster_link::RoomMembersSnapshot>,
+) -> cluster_link::RoomMembersSnapshot {
+    fn add_ids(into: &mut Vec<String>, more: &[String]) {
+        for id in more {
+            if !into
+                .iter()
+                .any(|have| have.trim_end_matches('=') == id.trim_end_matches('='))
+            {
+                into.push(id.clone());
+            }
+        }
+    }
+    fn endpoint_key(entry: &serde_json::Value) -> Option<(String, String)> {
+        let identity = entry.get("identity")?.as_str()?;
+        let device = entry
+            .get("device")
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        Some((identity.trim_end_matches('=').to_owned(), device))
+    }
+
+    let mut merged = local;
+    let mut endpoints: HashSet<(String, String)> =
+        merged.devices.iter().filter_map(endpoint_key).collect();
+    for sibling in remote {
+        add_ids(&mut merged.members, &sibling.members);
+        add_ids(&mut merged.chat_members, &sibling.chat_members);
+        for entry in sibling.devices {
+            if let Some(key) = endpoint_key(&entry) {
+                if endpoints.insert(key) {
+                    merged.devices.push(entry);
+                }
+            }
+        }
+    }
+    merged
+}
+
 /// File payload frames must never be *dropped* by a byte quota.
 ///
 /// Chunks are fire-and-forget: nothing retransmits, and the receiver has no way
@@ -3283,17 +3379,15 @@ impl SupernodeHandler {
         // text subscribers) so the joiner's key-group view matches everyone
         // else's from the first snapshot — otherwise a members-only frame could
         // race the broadcast below and transiently drop subscribers from keying.
-        let chat_members = sfu.read().get_chat_recipients(room_id);
-        let devices = sfu
-            .read()
-            .get_room(room_id)
-            .map(|room| room.device_roster())
-            .unwrap_or_default();
-        self.state.send_signed(
-            &msg.sender,
-            MessageType::SfuMembers,
-            json!({"room_id": room_id, "members": members, "chat_members": chat_members, "devices": devices}),
-        );
+        // Siblings' members too, so a joiner on another node than the rest of
+        // the room keys it with them.
+        if let Some(local) = self.state.local_room_members(room_id) {
+            self.state.send_signed(
+                &msg.sender,
+                MessageType::SfuMembers,
+                self.state.sfu_members_payload(local),
+            );
+        }
 
         // Notify existing members
         for member in &members {
@@ -3359,6 +3453,11 @@ impl SupernodeHandler {
         } else {
             sfu.write().leave_room(&msg.sender, room_id)
         };
+        info!(
+            "Peer {} left room {} voice",
+            &msg.sender[..12.min(msg.sender.len())],
+            room_id
+        );
 
         if let Some(ref relay) = self.state.relay {
             if msg.source_device.is_some() {
@@ -4569,6 +4668,21 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Ok(false) => {}
                     Err(error) => warn!("Could not save clustered room secret rotation: {error}"),
+                }
+            }),
+        });
+        let members_local = weak.clone();
+        let members_changed = weak.clone();
+        link.set_room_members_sync(cluster_link::RoomMembersSync {
+            local: Arc::new(move || {
+                members_local
+                    .upgrade()
+                    .map(|state| state.local_rooms_members())
+                    .unwrap_or_default()
+            }),
+            changed: Arc::new(move |room_id| {
+                if let Some(state) = members_changed.upgrade() {
+                    state.announce_cluster_room_members(room_id);
                 }
             }),
         });
@@ -6674,5 +6788,57 @@ mod hello_proof_tests {
         assert!(hello_proof_payload(&hello(json!({ "challenge": 7 }))).is_none());
         let long = "a".repeat(MAX_HELLO_CHALLENGE_LEN + 1);
         assert!(hello_proof_payload(&hello(json!({ "challenge": long }))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod room_members_merge_tests {
+    use super::*;
+
+    fn snapshot(
+        members: &[&str],
+        chat: &[&str],
+        devices: Vec<serde_json::Value>,
+    ) -> cluster_link::RoomMembersSnapshot {
+        cluster_link::RoomMembersSnapshot {
+            room_id: "r".into(),
+            members: members.iter().map(|m| (*m).to_owned()).collect(),
+            chat_members: chat.iter().map(|m| (*m).to_owned()).collect(),
+            devices,
+        }
+    }
+
+    #[test]
+    fn siblings_members_join_ours_once_each() {
+        let local = snapshot(
+            &["aa=="],
+            &["aa==", "text"],
+            vec![json!({"identity": "aa==", "device": 1, "voice": true})],
+        );
+        let moved = snapshot(
+            &["bb"],
+            &["bb", "aa"],
+            vec![
+                json!({"identity": "aa", "device": 1, "voice": false}),
+                json!({"identity": "bb", "device": 2, "voice": true}),
+            ],
+        );
+        let merged = merge_room_members(local, vec![moved]);
+        assert_eq!(merged.members, vec!["aa==", "bb"]);
+        assert_eq!(merged.chat_members, vec!["aa==", "text", "bb"]);
+        // Our own entry for an endpoint wins over a sibling's.
+        assert_eq!(
+            merged.devices,
+            vec![
+                json!({"identity": "aa==", "device": 1, "voice": true}),
+                json!({"identity": "bb", "device": 2, "voice": true}),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_no_siblings_the_roster_is_ours() {
+        let local = snapshot(&["aa"], &["aa"], Vec::new());
+        assert_eq!(merge_room_members(local.clone(), Vec::new()), local);
     }
 }

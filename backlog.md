@@ -84,6 +84,29 @@ revoked/expired, the receiver dropped the partial, and no file was published.
 The first missing chunk was 1145. That run does not pass. The 4 GiB room pull
 does not pass.
 
+Reruns on 2026-12-17 with two headless clients
+([room_file_voice_live](rust/doubleslash-client/examples/room_file_voice_live.rs))
+on acdc, one sending a voice tone in 3-second talkspurts, left these open:
+
+- **The sending node can disconnect the downloader.** Within seconds of a
+  download starting, node a's send queue to the receiver overran
+  `PEER_QUEUE_MAX_BYTES` and the node closed that connection. The sending
+  client also logged `room.file.v1 outbound quota exceeded … dropping
+  SfuFileChunk`. Nothing slows the sender to what the receiver's path takes.
+- **Room file frames do not cross cluster nodes.** Chat, voice and video are
+  replicated between siblings; `SfuFileRequest`, chunks and COMPLETE are not.
+  Once either member fails over to another node, a download stalls and its
+  resume is refused (`sender … is not a member of room`). The receiver also
+  sends that resume to the node it left.
+- **Continuous voice holds file bytes back indefinitely.** With voice that never
+  pauses, no file bytes moved for ten minutes and the download failed as
+  Interrupted. With talkspurts, a 64 MiB pull passed with no voice loss. Decide
+  whether a talking member should let some file data through.
+- **A 5-second silence after one failover is unexplained.** The receiver was
+  dropped (first item) and failed over; for about 5 s it received no voice
+  from the sender, which was still on the original node. A later run with a
+  forced failover lost one frame. The nodes now log enough to trace it.
+
 ### Unified room member list and trust invites
 
 The room member list lives in the Rooms tree on both clients (`RoomTree` /
@@ -150,6 +173,15 @@ Still open:
   on its own. The same run covers the stricter key acceptance: a key is taken
   only from a sender the room's roster lists, so a join whose key outruns its
   roster should still be keyed within a second or two, by the keyer's reseal.
+- Keying after one member fails over, with real clients. Nodes now share
+  their room members over the cluster link and report the whole cluster's
+  in `SfuMembers`, and a failover leaves the extra siblings it joined. Before
+  that, a member that moved to a sibling vanished for the rest, who rotated
+  away from it and refused its key, so it heard nothing for the rest of the
+  call. Two headless clients on acdc passed on 2026-12-17: one keyed
+  through, and one forced failover lost one frame
+  ([result](docs/ACCEPTANCE.md#results)). Repeat with the desktop and phone,
+  and listen.
 
 **Testing note:** the public `default` room is a bad place to test room E2E. It
 carries members on clients you do not control, and a single un-upgraded
@@ -178,7 +210,12 @@ Direct 1:1 voice is proven. Distinct-identity desktop/phone chat passed
    arrives during a dial, then retest direct calls and private rooms, including
    an outage longer than the handover window.
 
-Both steps are scripted in [acceptance §2](docs/ACCEPTANCE.md#2-android-private-room-voice-and-the-background).
+3. **A room invite opened while the app is running.** On 2026-12-16 a
+   `doubleslash://room#…` link sent to the running Pixel 11 saved the room
+   (22:09:23) but the app stayed on the Peers screen. It should open the
+   room, as it does when the link starts the app.
+
+The first two steps are scripted in [acceptance §2](docs/ACCEPTANCE.md#2-android-private-room-voice-and-the-background).
 
 ### Windows two-client + room media checklist
 

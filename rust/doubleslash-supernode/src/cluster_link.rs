@@ -135,7 +135,64 @@ pub enum ClusterMsgKind {
     RoomSecretRotation {
         rotation: RoomSecretRotation,
     },
+    /// The sender's own members of one room, sent when they change. Replaces
+    /// the sender's earlier snapshot of that room; an empty one removes it.
+    RoomMembers {
+        room: RoomMembersSnapshot,
+    },
+    /// Every room the sender has members in. Sent on link-up and periodically;
+    /// replaces all of the sender's earlier snapshots, so a room left out is
+    /// one it no longer has anyone in.
+    RoomMembersRoster {
+        rooms: Vec<RoomMembersSnapshot>,
+    },
 }
+
+/// One node's own members of a room: the peers attached to that node, not the
+/// ones it has heard of from siblings.
+///
+/// A node reports only the peers attached to it, but clients key a room over
+/// everyone in it. A member that moves to a sibling (its socket was dropped,
+/// or it joined through another address) vanished from every other member's
+/// view, so they rotated the room key away from it and then refused the key
+/// it minted. Siblings exchange these snapshots, and each node adds theirs to
+/// the `SfuMembers` it sends its own members.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomMembersSnapshot {
+    pub room_id: String,
+    /// Voice participants.
+    #[serde(default)]
+    pub members: Vec<String>,
+    /// Voice participants plus text-only subscribers.
+    #[serde(default)]
+    pub chat_members: Vec<String>,
+    /// `{identity, device, voice}` endpoint entries, as in `SfuMembers`.
+    #[serde(default)]
+    pub devices: Vec<serde_json::Value>,
+}
+
+impl RoomMembersSnapshot {
+    fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.chat_members.is_empty() && self.devices.is_empty()
+    }
+
+    /// Within the bounds a receiver keeps. A sibling is trusted, but one
+    /// misbehaving must not grow every other member's memory without limit.
+    fn within_bounds(&self) -> bool {
+        self.room_id.len() <= MAX_ROOM_ID_BYTES
+            && self.members.len() <= MAX_ROOM_MEMBERS
+            && self.chat_members.len() <= MAX_ROOM_MEMBERS
+            && self.devices.len() <= MAX_ROOM_MEMBERS
+    }
+}
+
+/// Most members one sibling snapshot of a room may list. Matches the client,
+/// which refuses a larger device roster.
+const MAX_ROOM_MEMBERS: usize = 1024;
+/// Most rooms one sibling may report members in.
+const MAX_MEMBER_ROOMS_PER_SIBLING: usize = 4096;
+/// Longest room id a sibling snapshot may carry.
+const MAX_ROOM_ID_BYTES: usize = 256;
 
 /// One client-authorization entry as advertised in a [`ClusterMsgKind::PeerAuthRoster`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +364,9 @@ struct LinkState {
     peers: HashMap<String, PeerLink>,
     /// member_id → set of room_ids that member has local subscribers for.
     remote_subs: HashMap<String, HashSet<String>>,
+    /// member_id → room_id → that member's own members of the room. Present
+    /// only while the member's link is up.
+    remote_members: HashMap<String, HashMap<String, RoomMembersSnapshot>>,
 }
 
 impl LinkState {
@@ -314,7 +374,70 @@ impl LinkState {
         Self {
             peers: HashMap::new(),
             remote_subs: HashMap::new(),
+            remote_members: HashMap::new(),
         }
+    }
+
+    /// Store `member`'s snapshot of one room. Returns whether it changed.
+    fn set_room_members(&mut self, member: &str, room: RoomMembersSnapshot) -> bool {
+        if !room.within_bounds() {
+            return false;
+        }
+        let rooms = self.remote_members.entry(member.to_owned()).or_default();
+        if room.is_empty() {
+            return rooms.remove(&room.room_id).is_some();
+        }
+        if rooms.get(&room.room_id) == Some(&room) {
+            return false;
+        }
+        if !rooms.contains_key(&room.room_id) && rooms.len() >= MAX_MEMBER_ROOMS_PER_SIBLING {
+            return false;
+        }
+        rooms.insert(room.room_id.clone(), room);
+        true
+    }
+
+    /// Replace everything `member` reported. Returns the rooms whose snapshot
+    /// changed, removed ones included.
+    fn replace_room_members(
+        &mut self,
+        member: &str,
+        rooms: Vec<RoomMembersSnapshot>,
+    ) -> Vec<String> {
+        let mut next: HashMap<String, RoomMembersSnapshot> = HashMap::new();
+        for room in rooms {
+            if room.is_empty() || !room.within_bounds() {
+                continue;
+            }
+            if next.len() >= MAX_MEMBER_ROOMS_PER_SIBLING && !next.contains_key(&room.room_id) {
+                break;
+            }
+            next.insert(room.room_id.clone(), room);
+        }
+        let previous = self.remote_members.remove(member).unwrap_or_default();
+        let mut changed: Vec<String> = previous
+            .iter()
+            .filter(|(room_id, room)| next.get(*room_id) != Some(*room))
+            .map(|(room_id, _)| room_id.clone())
+            .collect();
+        changed.extend(
+            next.keys()
+                .filter(|room_id| !previous.contains_key(*room_id))
+                .cloned(),
+        );
+        if !next.is_empty() {
+            self.remote_members.insert(member.to_owned(), next);
+        }
+        changed.sort_unstable();
+        changed
+    }
+
+    /// Every sibling's snapshot of `room_id`.
+    fn room_members(&self, room_id: &str) -> Vec<RoomMembersSnapshot> {
+        self.remote_members
+            .values()
+            .filter_map(|rooms| rooms.get(room_id).cloned())
+            .collect()
     }
 
     /// Members (other than us) that have local subscribers for `room_id`.
@@ -340,6 +463,8 @@ pub struct ClusterLink {
     /// this node's current subscriptions immediately instead of waiting for the
     /// periodic refresh.
     local_rooms: RwLock<Option<LocalRoomsFn>>,
+    /// The room set last announced by [`ClusterLink::announce_subscriptions`].
+    announced_rooms: parking_lot::Mutex<Vec<String>>,
     /// Set in [`ClusterLink::start`]; source of durable room descriptors for the
     /// periodic roster gossip and the initial advertise on a new link.
     local_room_roster: RwLock<Option<LocalRoomRosterFn>>,
@@ -350,6 +475,7 @@ pub struct ClusterLink {
     /// re-gossip (and the initial advertise on a freshly-established link).
     local_space_roots: RwLock<Option<LocalSpaceRootsFn>>,
     room_rotations: RwLock<Option<RoomRotationSync>>,
+    room_members: RwLock<Option<RoomMembersSync>>,
     /// Fired by [`ClusterLink::shutdown`] to stop all background loops.
     shutdown: Arc<Notify>,
     /// The accept-side endpoint, retained so shutdown can close it.
@@ -360,6 +486,16 @@ pub struct ClusterLink {
 pub struct RoomRotationSync {
     pub load: Arc<dyn Fn() -> Vec<RoomSecretRotation> + Send + Sync>,
     pub apply: Arc<dyn Fn(RoomSecretRotation) + Send + Sync>,
+}
+
+/// How a node shares its room members with its siblings.
+#[derive(Clone)]
+pub struct RoomMembersSync {
+    /// This node's own members of every room that has any.
+    pub local: Arc<dyn Fn() -> Vec<RoomMembersSnapshot> + Send + Sync>,
+    /// A sibling's members of this room changed, or its link went down. Called
+    /// with no cluster-link lock held.
+    pub changed: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl ClusterLink {
@@ -380,10 +516,12 @@ impl ClusterLink {
             on_peer_auth,
             on_space_root,
             local_rooms: RwLock::new(None),
+            announced_rooms: parking_lot::Mutex::new(Vec::new()),
             local_room_roster: RwLock::new(None),
             local_peer_auth_roster: RwLock::new(None),
             local_space_roots: RwLock::new(None),
             room_rotations: RwLock::new(None),
+            room_members: RwLock::new(None),
             shutdown: Arc::new(Notify::new()),
             server_endpoint: RwLock::new(None),
         })
@@ -462,6 +600,45 @@ impl ClusterLink {
 
     pub fn replicate_room_rotation(&self, rotation: &RoomSecretRotation) {
         self.send_to_all_peers(&self.room_rotation_frame(rotation.clone()));
+    }
+
+    /// Set before [`ClusterLink::start`], so the first link-up already carries
+    /// this node's members.
+    pub fn set_room_members_sync(&self, sync: RoomMembersSync) {
+        *self.room_members.write() = Some(sync);
+    }
+
+    /// Tell every sibling this node's own members of one room changed. An
+    /// empty snapshot tells them nobody is left here.
+    pub fn publish_room_members(&self, room: RoomMembersSnapshot) {
+        let msg = ClusterMsg::signed(ClusterMsgKind::RoomMembers { room }, &self.identity);
+        self.send_to_all_peers(&msg.encode_frame());
+    }
+
+    /// Every linked sibling's own members of `room_id`.
+    pub fn remote_room_members(&self, room_id: &str) -> Vec<RoomMembersSnapshot> {
+        self.state.read().room_members(room_id)
+    }
+
+    fn room_members_roster_frame(&self) -> Option<Vec<u8>> {
+        let sync = self.room_members.read().clone()?;
+        let rooms = (sync.local)();
+        Some(
+            ClusterMsg::signed(ClusterMsgKind::RoomMembersRoster { rooms }, &self.identity)
+                .encode_frame(),
+        )
+    }
+
+    fn notify_room_members_changed(&self, rooms: &[String]) {
+        if rooms.is_empty() {
+            return;
+        }
+        let Some(sync) = self.room_members.read().clone() else {
+            return;
+        };
+        for room_id in rooms {
+            (sync.changed)(room_id);
+        }
     }
 
     fn room_rotation_frame(&self, rotation: RoomSecretRotation) -> Vec<u8> {
@@ -576,6 +753,11 @@ impl ClusterLink {
                             this.broadcast_subscriptions(&local_rooms());
                             this.broadcast_room_roster(&local_room_roster());
                             this.broadcast_peer_auth_roster(&local_peer_auth_roster());
+                            // Sent even when empty: it is what clears a room a
+                            // sibling missed the last change of.
+                            if let Some(frame) = this.room_members_roster_frame() {
+                                this.send_to_all_peers(&frame);
+                            }
                             for root in local_space_roots() {
                                 this.replicate_space_root(&root);
                             }
@@ -594,6 +776,30 @@ impl ClusterLink {
             .self_member()
             .and_then(|m| m.cluster_addr.as_ref())
             .and_then(|a| a.parse().ok())
+    }
+
+    /// Tell siblings at once when the rooms this node has members in change.
+    ///
+    /// A sibling copies a room's frames only to nodes that have announced the
+    /// room. Left to the periodic refresh, a member that failed over to this
+    /// node heard nothing from the rest of the room for up to
+    /// [`SUBSCRIPTION_REFRESH`]. Sends nothing when the set is unchanged.
+    pub fn announce_subscriptions(&self) {
+        let Some(local_rooms) = self.local_rooms.read().clone() else {
+            return;
+        };
+        let mut rooms = local_rooms();
+        rooms.sort_unstable();
+        rooms.dedup();
+        {
+            let mut announced = self.announced_rooms.lock();
+            if *announced == rooms {
+                return;
+            }
+            announced.clone_from(&rooms);
+        }
+        debug!("cluster: announcing members in {} room(s)", rooms.len());
+        self.broadcast_subscriptions(&rooms);
     }
 
     /// Send this node's current local room subscriptions to all connected peers.
@@ -785,6 +991,12 @@ impl ClusterLink {
             }
         }
 
+        // Our members at once, so the sibling's clients see them without
+        // waiting for the periodic refresh.
+        if let Some(frame) = self.room_members_roster_frame() {
+            let _ = send.write_all(&frame).await;
+        }
+
         // Sync durable revocation metadata even when no room is active. Keep
         // the reader running during this transfer so two large ledgers
         // cannot exhaust each other's stream credit before either reads.
@@ -818,9 +1030,15 @@ impl ClusterLink {
 
         // Teardown.
         writer.abort();
-        let mut st = self.state.write();
-        st.peers.remove(&member_id);
-        st.remote_subs.remove(&member_id);
+        let gone = {
+            let mut st = self.state.write();
+            st.peers.remove(&member_id);
+            st.remote_subs.remove(&member_id);
+            st.replace_room_members(&member_id, Vec::new())
+        };
+        // Its members are no longer known to be anywhere. If they moved, the
+        // sibling they moved to reports them again.
+        self.notify_room_members_changed(&gone);
         debug!("Cluster link to {} closed", short(&member_id));
         read_result
     }
@@ -869,6 +1087,11 @@ impl ClusterLink {
                 }
             }
             ClusterMsgKind::Subscriptions { rooms } => {
+                debug!(
+                    "cluster: {} has members in {} room(s)",
+                    short(member_id),
+                    rooms.len()
+                );
                 self.state
                     .write()
                     .remote_subs
@@ -933,6 +1156,23 @@ impl ClusterLink {
                 if let Some(sync) = self.room_rotations.read().clone() {
                     (sync.apply)(rotation);
                 }
+            }
+            ClusterMsgKind::RoomMembers { room } => {
+                let room_id = room.room_id.clone();
+                let count = room.chat_members.len();
+                let changed = self.state.write().set_room_members(member_id, room);
+                debug!(
+                    "cluster: {} has {count} member(s) in room {} (changed={changed})",
+                    short(member_id),
+                    short(&room_id)
+                );
+                if changed {
+                    self.notify_room_members_changed(&[room_id]);
+                }
+            }
+            ClusterMsgKind::RoomMembersRoster { rooms } => {
+                let changed = self.state.write().replace_room_members(member_id, rooms);
+                self.notify_room_members_changed(&changed);
             }
         }
     }
@@ -1764,5 +2004,281 @@ mod tests {
         got.sort();
         assert_eq!(got, vec!["B".to_string()]);
         assert!(st.members_for_room("room3").is_empty());
+    }
+
+    fn snapshot(room_id: &str, members: &[&str]) -> RoomMembersSnapshot {
+        let ids: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+        RoomMembersSnapshot {
+            room_id: room_id.to_owned(),
+            members: ids.clone(),
+            chat_members: ids,
+            devices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_sibling_snapshot_is_replaced_and_an_empty_one_removes_it() {
+        let mut st = LinkState::new();
+        assert!(st.set_room_members("B", snapshot("r", &["x"])));
+        assert!(
+            !st.set_room_members("B", snapshot("r", &["x"])),
+            "unchanged"
+        );
+        assert!(st.set_room_members("C", snapshot("r", &["y"])));
+        let mut ids: Vec<String> = st
+            .room_members("r")
+            .into_iter()
+            .flat_map(|room| room.members)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["x".to_owned(), "y".to_owned()]);
+
+        assert!(st.set_room_members("B", snapshot("r", &[])));
+        assert_eq!(st.room_members("r"), vec![snapshot("r", &["y"])]);
+        assert!(
+            !st.set_room_members("B", snapshot("r", &[])),
+            "already gone"
+        );
+    }
+
+    #[test]
+    fn a_sibling_roster_reports_the_rooms_it_changed_and_the_ones_it_dropped() {
+        let mut st = LinkState::new();
+        st.replace_room_members(
+            "B",
+            vec![snapshot("kept", &["x"]), snapshot("left", &["y"])],
+        );
+
+        let changed = st.replace_room_members(
+            "B",
+            vec![
+                snapshot("kept", &["x"]),
+                snapshot("new", &["z"]),
+                snapshot("empty", &[]),
+            ],
+        );
+        assert_eq!(changed, vec!["left".to_owned(), "new".to_owned()]);
+        assert!(st.room_members("left").is_empty());
+        assert!(st.room_members("empty").is_empty());
+
+        // A link going down is an empty roster.
+        let gone = st.replace_room_members("B", Vec::new());
+        assert_eq!(gone, vec!["kept".to_owned(), "new".to_owned()]);
+        assert!(!st.remote_members.contains_key("B"));
+    }
+
+    #[test]
+    fn an_oversized_sibling_snapshot_is_not_kept() {
+        let mut st = LinkState::new();
+        let many: Vec<String> = (0..=MAX_ROOM_MEMBERS).map(|i| i.to_string()).collect();
+        let big = RoomMembersSnapshot {
+            room_id: "r".into(),
+            members: many.clone(),
+            chat_members: many,
+            devices: Vec::new(),
+        };
+        assert!(!st.set_room_members("B", big.clone()));
+        assert!(st.replace_room_members("B", vec![big]).is_empty());
+        assert!(st.room_members("r").is_empty());
+    }
+
+    /// A member that moved to a sibling stays in the room for the clients
+    /// still on the node it left: the sibling reports it over the link, and
+    /// the report goes away with the link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sibling_reports_its_room_members_and_they_go_with_its_link() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // A goes away below. Only the larger id accepts, and only the accept
+        // side's shutdown closes the connection; a dialer that stops leaves B
+        // to find out at the idle timeout, as a node that dies does.
+        let (id_a, id_b) = {
+            let one = Identity::generate();
+            let two = Identity::generate();
+            if one.public_id().trim_end_matches('=') > two.public_id().trim_end_matches('=') {
+                (one, two)
+            } else {
+                (two, one)
+            }
+        };
+        let (a_pub, b_pub) = (id_a.public_id(), id_b.public_id());
+        let no_repl: OnReplicateFn = Arc::new(|_| {});
+        let no_roster_rx: OnRoomRosterFn = Arc::new(|_| {});
+        let no_auth: OnPeerAuthFn = Arc::new(|_| {});
+        let no_root: OnSpaceRootFn = Arc::new(|_| {});
+        let changed_on_b = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+
+        let rooms: LocalRoomsFn = Arc::new(Vec::new);
+        let (link_a, link_b) = start_two_node_link(
+            &a_pub,
+            &b_pub,
+            |mem_a| {
+                let link = ClusterLink::new(
+                    id_a.clone(),
+                    mem_a,
+                    no_repl.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                );
+                // A already has someone in "lobby" when the link comes up.
+                link.set_room_members_sync(RoomMembersSync {
+                    local: Arc::new(|| vec![snapshot("lobby", &["early"])]),
+                    changed: Arc::new(|_| {}),
+                });
+                link
+            },
+            |mem_b| {
+                let link = ClusterLink::new(
+                    id_b.clone(),
+                    mem_b,
+                    no_repl.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                );
+                let changed = Arc::clone(&changed_on_b);
+                link.set_room_members_sync(RoomMembersSync {
+                    local: Arc::new(Vec::new),
+                    changed: Arc::new(move |room: &str| changed.lock().push(room.to_owned())),
+                });
+                link
+            },
+            TestRosters {
+                rooms: rooms.clone(),
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+            TestRosters {
+                rooms,
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+        )
+        .await;
+
+        async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+            for _ in 0..100 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{what}");
+        }
+
+        // The link-up roster.
+        wait_for("B never learned A's members at link-up", || {
+            link_b.remote_room_members("lobby") == vec![snapshot("lobby", &["early"])]
+        })
+        .await;
+
+        // A change, as it happens.
+        link_a.publish_room_members(snapshot("call", &["moved"]));
+        wait_for("B never learned the member that joined A", || {
+            link_b.remote_room_members("call") == vec![snapshot("call", &["moved"])]
+        })
+        .await;
+        assert!(changed_on_b.lock().contains(&"call".to_owned()));
+
+        // Gone with the link.
+        changed_on_b.lock().clear();
+        link_a.shutdown();
+        wait_for("B kept A's members after the link went down", || {
+            link_b.remote_room_members("call").is_empty()
+                && link_b.remote_room_members("lobby").is_empty()
+        })
+        .await;
+        let mut changed = changed_on_b.lock().clone();
+        changed.sort();
+        assert_eq!(changed, vec!["call".to_owned(), "lobby".to_owned()]);
+        link_b.shutdown();
+    }
+
+    /// A member that fails over to B joins a room B had nobody in. A must
+    /// start copying that room's frames to B at once, not at the next
+    /// periodic refresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_room_gained_after_link_up_is_replicated_without_waiting_for_the_refresh() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let (a_pub, b_pub) = (id_a.public_id(), id_b.public_id());
+        let received = Arc::new(parking_lot::Mutex::new(Vec::<ReplicatedMsg>::new()));
+        let on_b: OnReplicateFn = {
+            let r = received.clone();
+            Arc::new(move |m| r.lock().push(m))
+        };
+        let on_a: OnReplicateFn = Arc::new(|_| {});
+        let no_roster_rx: OnRoomRosterFn = Arc::new(|_| {});
+        let no_auth: OnPeerAuthFn = Arc::new(|_| {});
+        let no_root: OnSpaceRootFn = Arc::new(|_| {});
+        let b_room_set = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let b_rooms: LocalRoomsFn = {
+            let set = Arc::clone(&b_room_set);
+            Arc::new(move || set.lock().clone())
+        };
+
+        let (link_a, link_b) = start_two_node_link(
+            &a_pub,
+            &b_pub,
+            |mem_a| {
+                ClusterLink::new(
+                    id_a.clone(),
+                    mem_a,
+                    on_a.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                )
+            },
+            |mem_b| {
+                ClusterLink::new(
+                    id_b.clone(),
+                    mem_b,
+                    on_b.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                )
+            },
+            TestRosters {
+                rooms: Arc::new(Vec::new),
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+            TestRosters {
+                rooms: b_rooms,
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+        )
+        .await;
+        for _ in 0..100 {
+            if !link_a.connected_peer_ids().is_empty() && !link_b.connected_peer_ids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Let B's link-up subscriptions (empty) land first.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        b_room_set.lock().push("moved-in".to_owned());
+        link_b.announce_subscriptions();
+
+        // Well inside the 15 s refresh.
+        let mut delivered = false;
+        for _ in 0..30 {
+            link_a.replicate("moved-in", "m1", "frame");
+            if !received.lock().is_empty() {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(delivered, "A did not learn B's new room until the refresh");
+        link_a.shutdown();
+        link_b.shutdown();
     }
 }
