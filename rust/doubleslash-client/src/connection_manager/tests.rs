@@ -2124,6 +2124,172 @@ async fn our_other_device_can_pull_a_file_we_posted() {
         .all(|m| m.payload.get("to").and_then(Value::as_str) == Some(me.as_str())));
 }
 
+/// A requester that offers acknowledgements is paced by them, end to end. Our
+/// offer says we accept them, an acknowledgement opens the window without
+/// restarting the stream, and a requester that offered none is not held.
+#[tokio::test]
+async fn a_room_download_is_paced_by_the_requesters_acknowledgements() {
+    use crate::file_transfer::{CHUNK_SIZE, ROOM_PULL_ACK_EVERY, ROOM_PULL_WINDOW_CHUNKS};
+    use crate::identity::Identity;
+    use serde_json::Value;
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-A");
+    let me = t.identity.public_id();
+    let slot = t.cm.test_key_slot("SN-A", "default");
+    t.cm.test_mint_group_key(&slot);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.bin");
+    std::fs::write(&src, vec![3u8; CHUNK_SIZE * ROOM_PULL_WINDOW_CHUNKS * 3]).unwrap();
+    let tid = "tid-paced";
+    t.cm.test_send_room_file("SN-A", "default", src.to_str().unwrap(), tid);
+    t.cm.test_handle_next_internal_event().await;
+    let offer = harness::drain_ws(&mut sn)
+        .into_iter()
+        .find(|m| m.msg_type == MessageType::SfuFileOffer)
+        .expect("the offer goes out");
+    assert_eq!(offer.payload.get("pull_acks"), Some(&Value::Bool(true)));
+
+    let chunk_indexes = |sent: Vec<crate::protocol::SignalingMessage>| -> Vec<u64> {
+        sent.into_iter()
+            .filter(|m| m.msg_type == MessageType::SfuFileChunk)
+            .filter_map(|m| m.payload.get("chunk_index").and_then(Value::as_u64))
+            .collect()
+    };
+    let requester = Identity::generate();
+    let mut request = signed_room_file_msg(&requester, MessageType::SfuFileRequest, tid, &me);
+    request.payload.insert("acks".to_owned(), Value::Bool(true));
+    harness::sign(&requester, &mut request);
+    t.cm.handle_inbound_from_supernode("SN-A".into(), request)
+        .await;
+    let mut sent = chunk_indexes(harness::drain_ws(&mut sn));
+    for _ in 0..20 {
+        t.cm.test_pump_files().await;
+        sent.extend(chunk_indexes(harness::drain_ws(&mut sn)));
+    }
+    assert_eq!(
+        sent.len(),
+        ROOM_PULL_WINDOW_CHUNKS,
+        "the window holds the rest"
+    );
+
+    let mut ack = signed_room_file_msg(&requester, MessageType::SfuFileRequest, tid, &me);
+    ack.payload
+        .insert("ack".to_owned(), Value::from(ROOM_PULL_ACK_EVERY as u64));
+    harness::sign(&requester, &mut ack);
+    t.cm.handle_inbound_from_supernode("SN-A".into(), ack).await;
+    let mut more = chunk_indexes(harness::drain_ws(&mut sn));
+    for _ in 0..20 {
+        t.cm.test_pump_files().await;
+        more.extend(chunk_indexes(harness::drain_ws(&mut sn)));
+    }
+    assert_eq!(
+        more,
+        (ROOM_PULL_WINDOW_CHUNKS..ROOM_PULL_WINDOW_CHUNKS + ROOM_PULL_ACK_EVERY)
+            .map(|i| i as u64)
+            .collect::<Vec<_>>(),
+        "an acknowledgement continues the stream; it does not restart it"
+    );
+
+    // A requester that offered no acknowledgements gets the whole file.
+    let older = Identity::generate();
+    t.cm.handle_inbound_from_supernode(
+        "SN-A".into(),
+        signed_room_file_msg(&older, MessageType::SfuFileRequest, tid, &me),
+    )
+    .await;
+    let mut unpaced = chunk_indexes(harness::drain_ws(&mut sn));
+    for _ in 0..40 {
+        t.cm.test_pump_files().await;
+        unpaced.extend(chunk_indexes(harness::drain_ws(&mut sn)));
+    }
+    assert!(
+        unpaced.len() >= ROOM_PULL_WINDOW_CHUNKS * 3,
+        "{} chunks reached the unpaced requester",
+        unpaced.len()
+    );
+}
+
+/// The requester of a paced offer acknowledges as chunks arrive, with a
+/// request that carries `ack` and nothing that would restart the stream.
+#[tokio::test]
+async fn a_requester_acknowledges_a_paced_offer_as_chunks_arrive() {
+    use crate::file_transfer::{CHUNK_SIZE, ROOM_PULL_ACK_EVERY};
+    use crate::identity::Identity;
+    use serde_json::Value;
+    let mut t = harness::test_cm();
+    let mut sn = t.cm.test_add_supernode_session("SN-A");
+    let me = t.identity.public_id();
+    let origin = Identity::generate();
+    let slot = t.cm.test_key_slot("SN-A", "default");
+    t.cm.test_mint_group_key(&slot);
+    let total = ROOM_PULL_ACK_EVERY * 3;
+    let mut offer = signed_room_file_msg(&origin, MessageType::SfuFileOffer, "tid-ack", "");
+    offer.payload.remove("to");
+    for (k, v) in [
+        ("rel_path", Value::from("a.bin")),
+        ("sha256", Value::from("00")),
+        ("size", Value::from((CHUNK_SIZE * total) as u64)),
+        ("total_chunks", Value::from(total as u64)),
+        ("purpose", Value::from("room_file")),
+        ("pull_acks", Value::Bool(true)),
+    ] {
+        offer.payload.insert(k.to_owned(), v);
+    }
+    harness::sign(&origin, &mut offer);
+    t.cm.handle_inbound_from_supernode("SN-A".into(), offer)
+        .await;
+    assert!(t.cm.test_room_file_mgr().inbound_pull_acks("tid-ack"));
+    t.cm.test_accept_file("tid-ack").await;
+    let request = harness::drain_ws(&mut sn)
+        .into_iter()
+        .find(|m| m.msg_type == MessageType::SfuFileRequest)
+        .expect("accepting sends a request");
+    assert_eq!(request.payload.get("acks"), Some(&Value::Bool(true)));
+
+    for index in 0..ROOM_PULL_ACK_EVERY * 2 {
+        let (epoch, sealed) =
+            t.cm.test_seal_room_chunk(
+                &slot,
+                &origin.public_id(),
+                "tid-ack",
+                index as u64,
+                &vec![0u8; CHUNK_SIZE],
+            )
+            .unwrap();
+        let mut chunk = signed_room_file_msg(&origin, MessageType::SfuFileChunk, "tid-ack", &me);
+        use base64::Engine;
+        chunk.payload.insert(
+            "data".to_owned(),
+            Value::from(base64::engine::general_purpose::STANDARD.encode(sealed)),
+        );
+        chunk
+            .payload
+            .insert("chunk_index".to_owned(), Value::from(index as u64));
+        chunk.payload.insert("e2e".to_owned(), Value::Bool(true));
+        chunk
+            .payload
+            .insert("epoch".to_owned(), Value::from(epoch as u64));
+        harness::sign(&origin, &mut chunk);
+        t.cm.handle_inbound_from_supernode("SN-A".into(), chunk)
+            .await;
+    }
+    let acks: Vec<_> = harness::drain_ws(&mut sn)
+        .into_iter()
+        .filter(|m| m.msg_type == MessageType::SfuFileRequest)
+        .collect();
+    let acked: Vec<u64> = acks
+        .iter()
+        .filter_map(|m| m.payload.get("ack").and_then(Value::as_u64))
+        .collect();
+    assert_eq!(
+        acked,
+        vec![ROOM_PULL_ACK_EVERY as u64, (ROOM_PULL_ACK_EVERY * 2) as u64]
+    );
+    assert!(acks.iter().all(|m| !m.payload.contains_key("resume_from")
+        && m.payload.get("to").and_then(Value::as_str) == Some(origin.public_id().as_str())));
+    t.cm.test_room_file_mgr().discard_inbound("tid-ack");
+}
+
 fn signed_room_pull(
     from: &crate::identity::Identity,
     tid: &str,

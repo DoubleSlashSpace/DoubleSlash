@@ -934,6 +934,27 @@ impl ConnectionManager {
         self.group_keys.new_owner_epoch(slot);
     }
 
+    /// Test-only: seal a room file chunk under `slot`'s current key, as a
+    /// member holding the same key would.
+    #[cfg(test)]
+    pub(super) fn test_seal_room_chunk(
+        &self,
+        slot: &str,
+        sender: &str,
+        transfer_id: &str,
+        chunk_index: u64,
+        data: &[u8],
+    ) -> Option<(u8, Vec<u8>)> {
+        crate::group_key::seal_file_chunk(
+            &self.slot_keys(slot),
+            "default",
+            sender,
+            transfer_id,
+            chunk_index,
+            data,
+        )
+    }
+
     /// Test-only: rotate `slot`'s group key without distributing it — the
     /// state a rotation some member never heard about leaves behind.
     #[cfg(test)]

@@ -469,6 +469,12 @@ pull content from the originator. Targeted room frames reach the requesting
 identity's endpoints, including the author's sibling device. An endpoint that
 never held an offer stays silent instead of canceling its sibling's stream.
 Revocation stops further serving but cannot recall delivered copies.
+A room download is paced by the requester: the offer carries `pull_acks`, the
+request answers with `acks`, and the requester then acknowledges every 8 chunks
+it stores (an `SfuFileRequest` with `ack` and no `resume_from`). The sender stays
+within 32 chunks of the last acknowledgement, so a downlink slower than the
+sender's uplink no longer fills the node's 8 MiB queue to that member and gets
+it disconnected. A requester that offers no acknowledgements is not windowed.
 
 Files above `INLINE_MAX` (8 MiB) stream uncompressed without deltas, up to
 4 GiB. Preparation and whole-file hashing run off the manager loop. A download

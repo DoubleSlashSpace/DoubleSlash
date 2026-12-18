@@ -253,12 +253,31 @@ impl ConnectionManager {
                     .feature_registry
                     .gate_through_feature(fid, target, byte_est)
                 {
-                    warn!(
-                        "[gate_through_feature] {} outbound quota exceeded for {}; dropping {:?}",
-                        fid,
-                        &target[..8.min(target.len())],
+                    // A file data frame is not lost here: the pump rewinds its
+                    // cursor and sends it again, so the quota is how a fast
+                    // download is paced, many times a second.
+                    let paced = matches!(
                         msg.msg_type,
+                        MessageType::FileTransferChunk
+                            | MessageType::FileTransferComplete
+                            | MessageType::SfuFileChunk
+                            | MessageType::SfuFileComplete
                     );
+                    if paced {
+                        debug!(
+                            "[gate_through_feature] {} outbound quota reached for {}; holding {:?}",
+                            fid,
+                            &target[..8.min(target.len())],
+                            msg.msg_type,
+                        );
+                    } else {
+                        warn!(
+                            "[gate_through_feature] {} outbound quota exceeded for {}; dropping {:?}",
+                            fid,
+                            &target[..8.min(target.len())],
+                            msg.msg_type,
+                        );
+                    }
                     if let Some((peer_id, message_id)) = chat_attempt {
                         self.emit_event(ConnectionEvent::ChatSendFailed {
                             peer_id,

@@ -2609,6 +2609,9 @@ impl ConnectionManager {
         if let Some(secs) = json_offer_ttl(msg.payload.get("offer_ttl_secs")) {
             self.room_file_mgr.set_inbound_offer_ttl(&tid, secs);
         }
+        if msg.payload.get("pull_acks").and_then(Value::as_bool) == Some(true) {
+            self.room_file_mgr.set_inbound_pull_acks(&tid);
+        }
         // Do NOT auto-accept. Room files are advertised and pulled: the user
         // decides, and only then does `accept_room_file` send an
         // SfuFileRequest. Auto-accepting here meant every member downloaded
@@ -2697,6 +2700,9 @@ impl ConnectionManager {
             msg.payload
                 .insert("resume_from".to_owned(), Value::from(from as u64));
         }
+        if self.room_file_mgr.inbound_pull_acks(transfer_id) {
+            msg.payload.insert("acks".to_owned(), Value::Bool(true));
+        }
         info!(
             "[room.file.v1] requesting transfer {} from {}{}",
             &transfer_id[..8.min(transfer_id.len())],
@@ -2705,6 +2711,35 @@ impl ConnectionManager {
                 .map(|n| format!(" from chunk {n}"))
                 .unwrap_or_default()
         );
+        self.dispatch_outbound(msg).await;
+    }
+
+    /// Tell the originator of a room download how far it has arrived.
+    ///
+    /// Rides `SfuFileRequest` with `ack` and no `resume_from`, so supernodes
+    /// route it like any request. Sent only when the offer carried
+    /// `pull_acks`: an older sender would restart the stream from chunk 0.
+    pub(super) async fn send_room_file_ack(&mut self, transfer_id: &str, next: usize) {
+        let Some((origin, room_id, sn)) = self.room_file_mgr.inbound_route(transfer_id) else {
+            return;
+        };
+        let sn = if sn.is_empty() {
+            self.current_supernode_id.clone()
+        } else {
+            sn
+        };
+        let route = self.live_room_route(&sn);
+        let mut msg = SignalingMessage::new(MessageType::SfuFileRequest, self.identity.public_id());
+        msg.target = Some(route);
+        msg.payload
+            .insert("room_id".to_owned(), Value::String(room_id));
+        msg.payload.insert(
+            "transfer_id".to_owned(),
+            Value::String(transfer_id.to_owned()),
+        );
+        msg.payload.insert("to".to_owned(), Value::String(origin));
+        msg.payload
+            .insert("ack".to_owned(), Value::from(next as u64));
         self.dispatch_outbound(msg).await;
     }
 
@@ -2802,6 +2837,21 @@ impl ConnectionManager {
         if !to.is_empty() && !same_supernode_pad(to, &me) {
             return;
         }
+        // An acknowledgement only opens that download's window. It never
+        // starts or restarts a stream, and needs no answer.
+        if let Some(next) = msg.payload.get("ack").and_then(Value::as_u64) {
+            if !self
+                .room_file_mgr
+                .on_pull_ack(&tid, &msg.sender, next as usize)
+            {
+                debug!(
+                    "[room.file.v1] acknowledgement from {} for transfer {} with no paced download",
+                    &msg.sender[..8.min(msg.sender.len())],
+                    &tid[..8.min(tid.len())]
+                );
+            }
+            return;
+        }
         // The offer may be gone: the sender deleted the message, or its
         // advertisement window has passed for someone who has not started.
         // A member who already has a pull keeps it while that download makes
@@ -2842,14 +2892,16 @@ impl ConnectionManager {
             &msg.sender[..8.min(msg.sender.len())],
             &tid[..8.min(tid.len())]
         );
-        let evs = self.room_file_mgr.start_room_pull(
-            &tid,
-            &msg.sender,
-            resume_from,
-            ROOM_FILE_CHUNK_BUDGET,
-            &room_id,
+        let request = crate::file_transfer::PullRequest {
+            requester: &msg.sender,
+            from_chunk: resume_from,
+            room_id: &room_id,
             supernode_id,
-        );
+            acks: msg.payload.get("acks").and_then(Value::as_bool) == Some(true),
+        };
+        let evs = self
+            .room_file_mgr
+            .start_room_pull(&tid, &request, ROOM_FILE_CHUNK_BUDGET);
         self.dispatch_room_transfer_events(evs, supernode_id, &room_id, &msg.sender)
             .await;
     }
@@ -3019,8 +3071,12 @@ impl ConnectionManager {
         // chunk to base64 purely so `on_chunk_received` could decode it again —
         // two allocations and two codec passes per chunk, ~4 000 of them for a
         // 250 MB file.
+        let ack = self.room_file_mgr.note_chunk_for_ack(&tid, idx);
         let evs = self.room_file_mgr.on_chunk_bytes_received(&tid, idx, plain);
         self.dispatch_room_transfer_events(evs, "", "", "").await;
+        if let Some(next) = ack {
+            self.send_room_file_ack(&tid, next).await;
+        }
     }
 
     pub(super) async fn handle_sfu_file_complete(&mut self, msg: &SignalingMessage) {
@@ -3225,6 +3281,10 @@ impl ConnectionManager {
                     // so receivers never render the room or supernode as author.
                     if room_msg_type == MessageType::SfuFileOffer {
                         payload.insert("origin_id".into(), Value::String(sender.clone()));
+                        // We pace each download by the requester's
+                        // acknowledgements. A requester sends them only when
+                        // the offer says so.
+                        payload.insert("pull_acks".into(), Value::Bool(true));
                     }
                     // E2E-seal chunk data under real group-key material only
                     // (deterministic fallback is not supernode-opaque). Drop

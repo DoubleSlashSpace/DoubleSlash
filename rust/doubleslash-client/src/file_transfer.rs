@@ -79,6 +79,19 @@ const TRANSFER_RETAIN_SECS: f64 = 300.0;
 /// still exceeds the 8 MB/s `room.file.v1` quota, so the quota — not this
 /// number — is what actually paces the transfer.
 pub const ROOM_FILE_CHUNK_BUDGET: usize = 8;
+/// Room download chunks a sender lets run ahead of the requester's last
+/// acknowledgement, for a requester that acknowledges.
+///
+/// The supernode closes a member whose write queue passes 8 MiB
+/// (`PEER_QUEUE_MAX_BYTES`), and nothing but the requester's own link drains
+/// that queue. The quota paced the sender at 8 MB/s whatever the receiver
+/// could take, so a slower downlink filled the queue within seconds. A sealed
+/// 64 KiB chunk is about 88 KiB of base64 JSON, so this window keeps one
+/// download under 3 MiB of that queue while still allowing 2 MiB per round
+/// trip: about 20 MB/s at 100 ms.
+pub const ROOM_PULL_WINDOW_CHUNKS: usize = 32;
+/// A requester acknowledges after every this many chunks it stores.
+pub const ROOM_PULL_ACK_EVERY: usize = 8;
 /// First backoff step after a pump turn that reached no transport, in seconds.
 const STALL_BACKOFF_BASE_SECS: f64 = 0.1;
 /// Ceiling on the backoff between retries of a stalled outbound stream.
@@ -303,6 +316,10 @@ struct RoomPull {
     stall_count: u32,
     stalled_since: Option<f64>,
     retry_after: f64,
+    /// The next chunk the requester has not acknowledged, when it said it
+    /// acknowledges. The cursor stays within [`ROOM_PULL_WINDOW_CHUNKS`] of
+    /// it. `None` is an older requester, which is not paced this way.
+    acked: Option<usize>,
 }
 
 impl OutboundTransfer {
@@ -402,6 +419,12 @@ pub struct InboundTransfer {
     /// instead of failing the transfer — chunks and COMPLETE can take different
     /// transports when the QUIC signaling queue is full.
     complete_requested: bool,
+    /// The room offer said its sender paces downloads by our acknowledgements
+    /// (`pull_acks`). An older sender would read an acknowledgement as a new
+    /// request and restart the stream, so none is sent without it.
+    pull_acks: bool,
+    /// Chunks that have arrived since the last acknowledgement.
+    unacked: usize,
 }
 
 impl InboundTransfer {
@@ -451,6 +474,8 @@ impl InboundTransfer {
             resumable: false,
             sink,
             complete_requested: false,
+            pull_acks: false,
+            unacked: 0,
         }
     }
 
@@ -1051,18 +1076,21 @@ impl FileTransferManager {
 
     /// Start or restart one member's download of a room offer.
     ///
-    /// Other members' cursors are left where they are. `supernode_id` is the
-    /// host that delivered the request, and every later slice for this member
-    /// goes back there. `room_id` is the room the request named.
+    /// Other members' cursors are left where they are. The first slice is at
+    /// most `budget` chunks.
     pub fn start_room_pull(
         &mut self,
         transfer_id: &str,
-        requester: &str,
-        from_chunk: usize,
+        request: &PullRequest<'_>,
         budget: usize,
-        room_id: &str,
-        supernode_id: &str,
     ) -> Vec<TransferEvent> {
+        let PullRequest {
+            requester,
+            from_chunk,
+            room_id,
+            supernode_id,
+            acks,
+        } = *request;
         // A user delete removes the record and tombstones it. Age alone does
         // not: a member who already started keeps their cursor.
         if self.revoked.contains_key(transfer_id) {
@@ -1094,7 +1122,11 @@ impl FileTransferManager {
         pull.stall_count = 0;
         pull.stalled_since = None;
         pull.retry_after = 0.0;
+        // A request says where the requester's stream starts, so the window
+        // counts from there, whatever an earlier stream acknowledged.
+        pull.acked = acks.then_some(pull.chunks_sent);
         let cursor = pull.chunks_sent;
+        let budget = pull.window_budget(budget);
         xfer.state = TransferState::Transferring;
         xfer.last_progress_at = now;
         xfer.finished_at = None;
@@ -1182,16 +1214,19 @@ impl FileTransferManager {
             .collect();
         let mut out = Vec::with_capacity(ready.len());
         for requester in ready {
-            let Some((cursor, room_id, supernode_id)) = xfer.pulls.get(&requester).map(|pull| {
-                (
-                    pull.chunks_sent,
-                    pull.room_id.clone(),
-                    pull.supernode_id.clone(),
-                )
-            }) else {
+            let Some((cursor, pull_budget, room_id, supernode_id)) =
+                xfer.pulls.get(&requester).map(|pull| {
+                    (
+                        pull.chunks_sent,
+                        pull.window_budget(budget),
+                        pull.room_id.clone(),
+                        pull.supernode_id.clone(),
+                    )
+                })
+            else {
                 continue;
             };
-            let (evs, next, _done) = emit_chunks(xfer, cursor, budget, &requester);
+            let (evs, next, _done) = emit_chunks(xfer, cursor, pull_budget, &requester);
             let failed = xfer.state == TransferState::Failed;
             if let Some(pull) = xfer.pulls.get_mut(&requester) {
                 pull.chunks_sent = next;
@@ -1320,6 +1355,68 @@ impl FileTransferManager {
         if let Some(x) = self.inbound.get_mut(transfer_id) {
             x.offer_ttl_secs = clamp_offer_ttl_secs(secs);
         }
+    }
+
+    /// The room offer `transfer_id` said its sender paces by acknowledgements.
+    pub fn set_inbound_pull_acks(&mut self, transfer_id: &str) {
+        if let Some(x) = self.inbound.get_mut(transfer_id) {
+            x.pull_acks = true;
+        }
+    }
+
+    /// Whether our requests for `transfer_id` should offer acknowledgements.
+    pub fn inbound_pull_acks(&self, transfer_id: &str) -> bool {
+        self.inbound.get(transfer_id).is_some_and(|x| x.pull_acks)
+    }
+
+    /// Count a chunk of a download we are acknowledging.
+    ///
+    /// Every [`ROOM_PULL_ACK_EVERY`] chunks this returns the next chunk index
+    /// to acknowledge: one past the chunk in hand, since chunks of one stream
+    /// arrive in order.
+    pub fn note_chunk_for_ack(&mut self, transfer_id: &str, chunk_index: usize) -> Option<usize> {
+        let x = self.inbound.get_mut(transfer_id)?;
+        let live = x.state == TransferState::Transferring
+            || (x.state == TransferState::Failed && x.resumable);
+        if !live || !x.pull_acks || x.room_id.is_empty() || chunk_index >= x.total_chunks {
+            return None;
+        }
+        x.unacked += 1;
+        if x.unacked < ROOM_PULL_ACK_EVERY {
+            return None;
+        }
+        x.unacked = 0;
+        Some(chunk_index + 1)
+    }
+
+    /// The requester has every chunk of our offer below `next`.
+    ///
+    /// Opens the window of a pull that acknowledges. An acknowledgement only
+    /// ever moves forward, never past the cursor, and counts as progress so an idle check does not
+    /// collect a download that is waiting on a slow link. False when there is
+    /// no such pull.
+    pub fn on_pull_ack(&mut self, transfer_id: &str, requester: &str, next: usize) -> bool {
+        let now = unix_now_f64();
+        let Some(xfer) = self.outbound.get_mut(transfer_id) else {
+            return false;
+        };
+        let Some(key) = Self::stored_pull_key(&xfer.pulls, requester) else {
+            return false;
+        };
+        let Some(pull) = xfer.pulls.get_mut(&key) else {
+            return false;
+        };
+        // Nothing past what this stream has sent can be acknowledged. An
+        // acknowledgement from before a resume can name more than that, and
+        // must not let the new stream run ahead unpaced.
+        let sent = pull.chunks_sent;
+        let Some(acked) = pull.acked.as_mut() else {
+            return false;
+        };
+        *acked = (*acked).max(next.min(sent));
+        pull.last_progress_at = now;
+        xfer.last_progress_at = now;
+        true
     }
 
     /// True if we have an inbound transfer in flight (offer accepted or pending).
@@ -2675,6 +2772,22 @@ impl FileTransferManager {
 
 // ── Build chunk events for an outbound transfer ───────────────────────────────
 
+/// What one member's `SfuFileRequest` asked of a room offer.
+#[derive(Clone, Copy)]
+pub struct PullRequest<'a> {
+    pub requester: &'a str,
+    /// The first chunk the member still needs.
+    pub from_chunk: usize,
+    /// The room the request named.
+    pub room_id: &'a str,
+    /// The host that delivered the request. Every later slice for this member
+    /// goes back there.
+    pub supernode_id: &'a str,
+    /// The member acknowledges chunks, so its download is windowed by
+    /// [`ROOM_PULL_WINDOW_CHUNKS`].
+    pub acks: bool,
+}
+
 /// One requester's next slice, with the room and host that slice must use.
 pub struct RoomPullSlice {
     pub requester: String,
@@ -2694,6 +2807,19 @@ impl Default for RoomPull {
             stall_count: 0,
             stalled_since: None,
             retry_after: 0.0,
+            acked: None,
+        }
+    }
+}
+
+impl RoomPull {
+    /// How many chunks the window lets this pull send now, out of `budget`.
+    fn window_budget(&self, budget: usize) -> usize {
+        match self.acked {
+            Some(acked) => {
+                budget.min((acked + ROOM_PULL_WINDOW_CHUNKS).saturating_sub(self.chunks_sent))
+            }
+            None => budget,
         }
     }
 }
@@ -4176,6 +4302,173 @@ mod tests {
         (dir, tid, evs)
     }
 
+    fn chunk_frames(evs: &[TransferEvent]) -> Vec<u64> {
+        evs.iter()
+            .filter_map(|ev| match ev {
+                TransferEvent::SendMessage {
+                    message_type: MessageType::FileTransferChunk,
+                    payload,
+                    ..
+                } => payload.get("chunk_index").and_then(Value::as_u64),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pump_pull(mgr: &mut FileTransferManager, tid: &str, turns: usize) -> Vec<u64> {
+        let mut sent = Vec::new();
+        for _ in 0..turns {
+            for slice in mgr.pump_room_pulls(tid, ROOM_FILE_CHUNK_BUDGET).unwrap() {
+                sent.extend(chunk_frames(&slice.events));
+            }
+        }
+        sent
+    }
+
+    fn many_chunk_offer(
+        mgr: &mut FileTransferManager,
+        chunks: usize,
+    ) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        std::fs::write(&src, vec![7u8; chunks * CHUNK_SIZE]).unwrap();
+        let offer = prepare_path_offer(&src, "room_file", None).unwrap();
+        let (tid, _) = mgr.insert_prepared("room", "big.bin", offer, false, OFFER_TTL_SECS);
+        (dir, tid)
+    }
+
+    /// A requester that acknowledges gets at most a window of chunks ahead of
+    /// its last acknowledgement, however often the pump runs. The supernode
+    /// closed a receiver on a slower link once its queue passed 8 MiB.
+    #[test]
+    fn a_paced_room_pull_waits_for_acknowledgements() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid) = many_chunk_offer(&mut mgr, ROOM_PULL_WINDOW_CHUNKS * 3);
+        let first = mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice=",
+                from_chunk: 0,
+                room_id: "room",
+                supernode_id: "sn",
+                acks: true,
+            },
+            ROOM_FILE_CHUNK_BUDGET,
+        );
+        let mut sent = chunk_frames(&first);
+        sent.extend(pump_pull(&mut mgr, &tid, 50));
+        assert_eq!(sent.len(), ROOM_PULL_WINDOW_CHUNKS, "stops at the window");
+        assert_eq!(sent.last(), Some(&(ROOM_PULL_WINDOW_CHUNKS as u64 - 1)));
+
+        assert!(mgr.on_pull_ack(&tid, "alice", ROOM_PULL_ACK_EVERY));
+        let more = pump_pull(&mut mgr, &tid, 50);
+        assert_eq!(
+            more.len(),
+            ROOM_PULL_ACK_EVERY,
+            "an acknowledgement opens that many"
+        );
+        assert_eq!(more[0], ROOM_PULL_WINDOW_CHUNKS as u64);
+
+        // An older acknowledgement does not move the window back.
+        assert!(mgr.on_pull_ack(&tid, "alice=", 1));
+        assert!(pump_pull(&mut mgr, &tid, 5).is_empty());
+    }
+
+    /// A resume starts a new window at its first chunk. An acknowledgement
+    /// from the stream before it cannot let the new one run ahead unpaced.
+    #[test]
+    fn an_acknowledgement_past_the_cursor_opens_no_more_than_a_window() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid) = many_chunk_offer(&mut mgr, ROOM_PULL_WINDOW_CHUNKS * 4);
+        mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice",
+                from_chunk: 0,
+                room_id: "room",
+                supernode_id: "sn",
+                acks: true,
+            },
+            ROOM_FILE_CHUNK_BUDGET,
+        );
+        pump_pull(&mut mgr, &tid, 50);
+        mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice",
+                from_chunk: 4,
+                room_id: "room",
+                supernode_id: "sn",
+                acks: true,
+            },
+            ROOM_FILE_CHUNK_BUDGET,
+        );
+        assert!(mgr.on_pull_ack(&tid, "alice", ROOM_PULL_WINDOW_CHUNKS * 3));
+        let sent = pump_pull(&mut mgr, &tid, 50);
+        assert!(
+            sent.len() <= ROOM_PULL_WINDOW_CHUNKS,
+            "{} chunks went out ahead of any acknowledgement of this stream",
+            sent.len()
+        );
+    }
+
+    /// A requester that did not offer acknowledgements, an older client, is
+    /// not held to a window it would never open.
+    #[test]
+    fn an_unpaced_room_pull_is_not_windowed() {
+        let mut mgr = FileTransferManager::new();
+        let (_dir, tid) = many_chunk_offer(&mut mgr, ROOM_PULL_WINDOW_CHUNKS * 2);
+        mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "bob",
+                from_chunk: 0,
+                room_id: "room",
+                supernode_id: "sn",
+                acks: false,
+            },
+            ROOM_FILE_CHUNK_BUDGET,
+        );
+        pump_pull(&mut mgr, &tid, 50);
+        assert!(!mgr.on_pull_ack(&tid, "bob", 8), "no window to open");
+        let pull = &mgr.outbound[&tid].pulls["bob"];
+        assert_eq!(pull.chunks_sent, ROOM_PULL_WINDOW_CHUNKS * 2);
+    }
+
+    /// The receiver acknowledges every few chunks, and only an offer that
+    /// asked for it: an older sender reads the acknowledgement as a request.
+    #[test]
+    fn a_receiver_acknowledges_only_an_offer_that_asks() {
+        let mut mgr = FileTransferManager::new();
+        for id in ["paced", "unpaced"] {
+            mgr.on_offer_received_with_room(
+                "origin",
+                "room",
+                "host",
+                id,
+                "file",
+                "hash",
+                CHUNK_SIZE * 40,
+                40,
+                "room_file",
+                false,
+                false,
+                "",
+            );
+            mgr.accept_transfer_locally(id);
+        }
+        mgr.set_inbound_pull_acks("paced");
+        assert!(mgr.inbound_pull_acks("paced"));
+        assert!(!mgr.inbound_pull_acks("unpaced"));
+        let acks: Vec<usize> = (0..24)
+            .filter_map(|i| mgr.note_chunk_for_ack("paced", i))
+            .collect();
+        assert_eq!(acks, vec![8, 16, 24]);
+        assert!((0..24).all(|i| mgr.note_chunk_for_ack("unpaced", i).is_none()));
+        mgr.discard_inbound("paced");
+        mgr.discard_inbound("unpaced");
+    }
+
     /// The sharing client chooses the advertisement window, and a member who
     /// already started is still served after it. A different member is not.
     #[test]
@@ -4183,7 +4476,17 @@ mod tests {
         let mut mgr = FileTransferManager::new();
         let (_dir, tid, _) = path_offer(&mut mgr, "ttl-pull", 900.0);
         assert!(!mgr
-            .start_room_pull(&tid, "alice=", 0, 4, "room", "sn")
+            .start_room_pull(
+                &tid,
+                &PullRequest {
+                    requester: "alice=",
+                    from_chunk: 0,
+                    room_id: "room",
+                    supernode_id: "sn",
+                    acks: false
+                },
+                4
+            )
             .is_empty());
         let old = unix_now_f64() - 901.0;
         mgr.outbound.get_mut(&tid).unwrap().created_at = old;
@@ -4191,14 +4494,34 @@ mod tests {
         assert_eq!(mgr.gc(), 0);
         assert!(mgr.offer_was_withdrawn(&tid));
         assert!(
-            !mgr.start_room_pull(&tid, "alice", 1, 4, "room", "sn")
-                .is_empty(),
+            !mgr.start_room_pull(
+                &tid,
+                &PullRequest {
+                    requester: "alice",
+                    from_chunk: 1,
+                    room_id: "room",
+                    supernode_id: "sn",
+                    acks: false
+                },
+                4
+            )
+            .is_empty(),
             "the same member, padding aside, keeps the pull"
         );
         assert_eq!(mgr.outbound.get(&tid).unwrap().pulls.len(), 1);
         assert!(
-            mgr.start_room_pull(&tid, "bob", 0, 4, "room", "sn")
-                .is_empty(),
+            mgr.start_room_pull(
+                &tid,
+                &PullRequest {
+                    requester: "bob",
+                    from_chunk: 0,
+                    room_id: "room",
+                    supernode_id: "sn",
+                    acks: false
+                },
+                4
+            )
+            .is_empty(),
             "a member who has not started is refused after the window"
         );
         assert_eq!(mgr.outbound.get(&tid).unwrap().pulls.len(), 1);
@@ -4222,7 +4545,17 @@ mod tests {
     fn a_finished_pull_is_kept_while_that_member_made_progress() {
         let mut mgr = FileTransferManager::new();
         let (_dir, tid, _) = path_offer(&mut mgr, "ttl-done", OFFER_TTL_SECS);
-        mgr.start_room_pull(&tid, "alice", 0, 4, "room", "sn");
+        mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice",
+                from_chunk: 0,
+                room_id: "room",
+                supernode_id: "sn",
+                acks: false,
+            },
+            4,
+        );
         mgr.mark_pull_complete(&tid, "alice");
         let old = unix_now_f64() - OFFER_TTL_SECS - 1.0;
         mgr.outbound.get_mut(&tid).unwrap().created_at = old;
@@ -5206,8 +5539,28 @@ mod tests {
             .unwrap();
         mgr.remember_room_host(&tid, "offer-host");
 
-        let alice = mgr.start_room_pull(&tid, "alice", 0, 1, "default", "host-a");
-        let bob = mgr.start_room_pull(&tid, "bob", 0, 1, "default", "host-b");
+        let alice = mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice",
+                from_chunk: 0,
+                room_id: "default",
+                supernode_id: "host-a",
+                acks: false,
+            },
+            1,
+        );
+        let bob = mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "bob",
+                from_chunk: 0,
+                room_id: "default",
+                supernode_id: "host-b",
+                acks: false,
+            },
+            1,
+        );
         assert_eq!(chunk_to(&alice), Some((0, "alice".to_owned())));
         assert_eq!(chunk_to(&bob), Some((0, "bob".to_owned())));
         let offer = mgr.outbound.get(&tid).unwrap();
@@ -5250,7 +5603,17 @@ mod tests {
             .offer_file_from_path("default", "room.bin", &path, "room_file", false)
             .unwrap();
         mgr.remember_room_host(&tid, "offer-host");
-        let _ = mgr.start_room_pull(&tid, "alice", 0, 1, "room-x", "request-host");
+        let _ = mgr.start_room_pull(
+            &tid,
+            &PullRequest {
+                requester: "alice",
+                from_chunk: 0,
+                room_id: "room-x",
+                supernode_id: "request-host",
+                acks: false,
+            },
+            1,
+        );
         assert_eq!(
             mgr.outbound_route(&tid),
             Some(("room-x".to_owned(), "request-host".to_owned()))

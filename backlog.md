@@ -88,11 +88,14 @@ Reruns on 2026-12-17 with two headless clients
 ([room_file_voice_live](rust/doubleslash-client/examples/room_file_voice_live.rs))
 on acdc, one sending a voice tone in 3-second talkspurts, left these open:
 
-- **The sending node can disconnect the downloader.** Within seconds of a
+- **The sending node could disconnect the downloader.** Within seconds of a
   download starting, node a's send queue to the receiver overran
-  `PEER_QUEUE_MAX_BYTES` and the node closed that connection. The sending
-  client also logged `room.file.v1 outbound quota exceeded … dropping
-  SfuFileChunk`. Nothing slows the sender to what the receiver's path takes.
+  `PEER_QUEUE_MAX_BYTES` and the node closed that connection. Room downloads
+  are now paced by the requester's acknowledgements (32-chunk window, an
+  acknowledgement every 8 chunks). A 1 GiB pull with voice on node a then
+  passed with no disconnect (see the acceptance log). Still to do: the 4 GiB
+  size, a run with the desktop and phone, and a window for 1:1 transfers
+  relayed through a node.
 - **Room file frames do not cross cluster nodes.** Chat, voice and video are
   replicated between siblings; `SfuFileRequest`, chunks and COMPLETE are not.
   Once either member fails over to another node, a download stalls and its
