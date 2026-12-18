@@ -353,8 +353,22 @@ members; private-room allowed sets are not replicated. Every node adds its
 siblings' members to the member list it sends its own clients, so a member that
 fails over to a sibling stays in the room, and its keying, for the rest. A node
 announces the rooms it has members in as soon as that set changes. Copies
-are deduplicated and never re-replicated. Room video stays an opaque datagram
-for room endpoints watching that sender, without a WebSocket media wrapper.
+are deduplicated and never re-replicated. Room file frames (offers, requests,
+chunks, COMPLETE, revokes) cross nodes as their own cluster message: the node
+a client handed the frame to delivers it to its own endpoints, then sends it
+to the siblings that hold the rest, naming the endpoints already served so each
+gets it once. A download therefore survives either member failing over. A node
+also passes a file frame from a member whose room sits on a sibling; that admits
+no one to the room. A node that predates the message skips it. Room video
+stays an opaque datagram for room endpoints watching that sender, without a
+WebSocket media wrapper.
+
+A node closes its cluster links when it stops, so its siblings drop them and
+redial at once. A sibling that stops without closing, such as one that crashed,
+is given up after 30 s without traffic; dialed links send keep-alives every
+5 s. Until then, room frames, members and keys sent to it are lost. When a link
+ends after its sibling has already linked again, the newer link keeps its
+entry.
 
 The UI groups a cluster under its representative node; unrelated nodes remain
 separate. Routing chooses a live host in the relevant cluster. Voice leave goes

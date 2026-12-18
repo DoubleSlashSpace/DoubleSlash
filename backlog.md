@@ -81,8 +81,9 @@ one hour, and a download already in progress keeps going while it makes
 progress. The clients in this run still treated that hour as a revoke. At
 22:03 UTC the sender refused the next resume of transfer 641cd9ea as
 revoked/expired, the receiver dropped the partial, and no file was published.
-The first missing chunk was 1145. That run does not pass. The 4 GiB room pull
-does not pass.
+The first missing chunk was 1145. That run does not pass. A 4 GiB room pull
+with voice between two headless clients on one node passed on 2026-12-17 (see
+below). The packaged desktop and Android clients have not run it.
 
 Reruns on 2026-12-17 with two headless clients
 ([room_file_voice_live](rust/doubleslash-client/examples/room_file_voice_live.rs))
@@ -93,14 +94,9 @@ on acdc, one sending a voice tone in 3-second talkspurts, left these open:
   `PEER_QUEUE_MAX_BYTES` and the node closed that connection. Room downloads
   are now paced by the requester's acknowledgements (32-chunk window, an
   acknowledgement every 8 chunks). A 1 GiB pull with voice on node a then
-  passed with no disconnect (see the acceptance log). Still to do: the 4 GiB
-  size, a run with the desktop and phone, and a window for 1:1 transfers
-  relayed through a node.
-- **Room file frames do not cross cluster nodes.** Chat, voice and video are
-  replicated between siblings; `SfuFileRequest`, chunks and COMPLETE are not.
-  Once either member fails over to another node, a download stalls and its
-  resume is refused (`sender … is not a member of room`). The receiver also
-  sends that resume to the node it left.
+  passed with no disconnect, and so did a 4 GiB pull, with no retries and one
+  voice frame lost (see the acceptance log). Still to do: a run with the
+  desktop and phone, and a window for 1:1 transfers relayed through a node.
 - **Continuous voice holds file bytes back indefinitely.** With voice that never
   pauses, no file bytes moved for ten minutes and the download failed as
   Interrupted. With talkspurts, a 64 MiB pull passed with no voice loss. Decide

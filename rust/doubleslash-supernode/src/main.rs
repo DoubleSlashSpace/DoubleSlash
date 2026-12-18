@@ -698,6 +698,89 @@ impl SupernodeState {
         }
     }
 
+    /// Hand a room file frame to these endpoints of this node.
+    fn send_room_file_frame(
+        &self,
+        targets: &[(String, Option<DeviceId>)],
+        mt: MessageType,
+        raw: &str,
+    ) {
+        // Chunks and COMPLETE already paid inbound quota on the sender.
+        // Outbound `raw.len()` is the full JSON (base64 + envelope) so it
+        // burns tokens faster than inbound and used to drop the rest of a
+        // large file after the first burst — sender at 100%, receiver stuck.
+        let file_data = file_payload_bypasses_quota(mt);
+        let wire_bytes = raw.len();
+        for (peer, device) in targets {
+            // Short-circuits for payload, so a chunk fan-out never drains the
+            // bucket the offers and revokes to this peer depend on.
+            let allowed = file_data
+                || self
+                    .features
+                    .gate_through_feature("room.file.v1", peer, wire_bytes);
+            if !allowed {
+                continue;
+            }
+            if !self.signaling.send_to_endpoint(peer, *device, raw) {
+                tracing::debug!(
+                    "[room.file.v1] {} is gone or too far behind for {:?}",
+                    &peer[..12.min(peer.len())],
+                    mt
+                );
+            }
+        }
+    }
+
+    /// Deliver a room file frame a sibling sent for this node's members.
+    ///
+    /// Deduped by id and never sent on. The frame goes where it would have
+    /// gone had the client sent it here, less the endpoints another node
+    /// already served.
+    fn deliver_replicated_room_file(&self, frame: cluster_link::RoomFileFrame) {
+        if !self.replication_seen.write().insert_new(&frame.message_id) {
+            return;
+        }
+        let Ok(msg) = SignalingMessage::from_json(&frame.raw) else {
+            return;
+        };
+        if !matches!(
+            msg.msg_type,
+            MessageType::SfuFileOffer
+                | MessageType::SfuFileRequest
+                | MessageType::SfuFileRevoke
+                | MessageType::SfuFileChunk
+                | MessageType::SfuFileComplete
+        ) {
+            return;
+        }
+        let named_room = msg
+            .payload
+            .get("room_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(sfu::DEFAULT_ROOM_ID);
+        if named_room != frame.room_id {
+            return;
+        }
+        let Some(ref sfu) = self.sfu else {
+            return;
+        };
+        let endpoints = sfu
+            .read()
+            .get_room(&frame.room_id)
+            .map(|room| room.chat_endpoints())
+            .unwrap_or_default();
+        let to = msg.payload.get("to").and_then(|v| v.as_str());
+        let skip: HashSet<&str> = frame.skip.iter().map(String::as_str).collect();
+        let targets: Vec<(String, Option<DeviceId>)> =
+            file_frame_endpoints(&endpoints, &msg.sender, msg.source_device, to)
+                .into_iter()
+                .filter(|(peer, device)| {
+                    !skip.contains(cluster_link::endpoint_key(peer, &json!(device)).as_str())
+                })
+                .collect();
+        self.send_room_file_frame(&targets, msg.msg_type, &frame.raw);
+    }
+
     /// Materialize a durable room advertised in a peer's `RoomRoster` so this
     /// member can accept a failed-over join for it. Idempotent — `create_room`
     /// leaves an existing room untouched. Preserves the advertised `creator_id`
@@ -2517,6 +2600,89 @@ fn merge_room_members(
     merged
 }
 
+/// Whether any sibling lists `peer` in the room, as a voice or text member.
+fn snapshots_list_member(snapshots: &[cluster_link::RoomMembersSnapshot], peer: &str) -> bool {
+    let peer = peer.trim_end_matches('=');
+    snapshots.iter().any(|room| {
+        room.members
+            .iter()
+            .chain(room.chat_members.iter())
+            .any(|id| id.trim_end_matches('=') == peer)
+    })
+}
+
+/// Which siblings get a room file frame, and the endpoints each must skip.
+///
+/// A `to` frame goes to the siblings holding an endpoint of that identity;
+/// an untargeted one (an offer, a withdrawn offer) to every sibling with
+/// members in the room. Each endpoint is served by one node: the ones `served`
+/// here, and those an earlier sibling in the list covers, are skipped. The
+/// frame's own source endpoint is never a target.
+fn room_file_routes(
+    siblings: &[(String, cluster_link::RoomMembersSnapshot)],
+    served: &[String],
+    source: &str,
+    to: Option<&str>,
+) -> Vec<(String, Vec<String>)> {
+    let wanted = |identity: &str| {
+        to.is_none_or(|to| identity.trim_end_matches('=') == to.trim_end_matches('='))
+    };
+    let mut covered: Vec<String> = served.to_vec();
+    let mut routes = Vec::new();
+    for (sibling, room) in siblings {
+        let mut endpoints: Vec<String> = room
+            .devices
+            .iter()
+            .filter_map(|entry| {
+                let identity = entry.get("identity")?.as_str()?;
+                let device = entry
+                    .get("device")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                wanted(identity).then(|| cluster_link::endpoint_key(identity, &device))
+            })
+            .collect();
+        if room.devices.is_empty() {
+            // A node that lists no devices still names its members.
+            endpoints.extend(
+                room.members
+                    .iter()
+                    .chain(room.chat_members.iter())
+                    .filter(|id| wanted(id))
+                    .map(|id| cluster_link::endpoint_key(id, &serde_json::Value::Null)),
+            );
+        }
+        let fresh: Vec<String> = endpoints
+            .into_iter()
+            .filter(|key| key != source && !covered.contains(key))
+            .collect();
+        if fresh.is_empty() {
+            continue;
+        }
+        let mut skip = covered.clone();
+        skip.truncate(cluster_link::MAX_ROOM_FILE_SKIP);
+        routes.push((sibling.clone(), skip));
+        for key in fresh {
+            if !covered.contains(&key) {
+                covered.push(key);
+            }
+        }
+    }
+    routes
+}
+
+/// The cluster id of a room file frame: its signature, which no two client
+/// messages share, or a digest of the frame when it has none.
+fn room_file_replication_id(msg: &SignalingMessage, raw: &str) -> String {
+    match msg.signature.as_deref().filter(|sig| !sig.is_empty()) {
+        Some(sig) => format!("rf:{sig}"),
+        None => {
+            use sha2::Digest;
+            format!("rf:{}", hex::encode(sha2::Sha256::digest(raw.as_bytes())))
+        }
+    }
+}
+
 /// File payload frames must never be *dropped* by a byte quota.
 ///
 /// Chunks are fire-and-forget: nothing retransmits, and the receiver has no way
@@ -3540,7 +3706,17 @@ impl SupernodeHandler {
 
         // Same membership gate chat and video state already apply. Without it a
         // signed non-member could fan file frames into any room they can name.
-        if !sfu.read().is_chat_sender(room_id, &msg.sender) {
+        // A member whose room sits on a sibling passes too: after a failover a
+        // download's requests and chunks still reach whichever node the client
+        // or its route picked. The sibling's list lets the frame through to
+        // the room's members; it admits no one to the room.
+        let link = self.state.cluster_link.read().clone();
+        let member_here = sfu.read().is_chat_sender(room_id, &msg.sender);
+        let member_on_sibling = !member_here
+            && link.as_ref().is_some_and(|link| {
+                snapshots_list_member(&link.remote_room_members(room_id), &msg.sender)
+            });
+        if !member_here && !member_on_sibling {
             tracing::warn!(
                 "[room.file.v1] sender {} is not a member of room {} — dropping file frame",
                 &msg.sender[..12.min(msg.sender.len())],
@@ -3554,41 +3730,46 @@ impl SupernodeHandler {
             .get_room(room_id)
             .map(|room| room.chat_endpoints())
             .unwrap_or_default();
-        let wire_bytes = raw.len();
 
         let to = msg.payload.get("to").and_then(|v| v.as_str());
         let targets = file_frame_endpoints(&endpoints, &msg.sender, msg.source_device, to);
-        if targets.is_empty() && to.is_some() {
+        self.state.send_room_file_frame(&targets, mt, raw);
+
+        // Then the room's members on siblings, each endpoint from one node.
+        // Frames from a sibling are delivered there and never sent on, so
+        // only the node a client handed the frame to does this.
+        let Some(link) = link else {
+            return;
+        };
+        let served: Vec<String> = targets
+            .iter()
+            .map(|(peer, device)| cluster_link::endpoint_key(peer, &json!(device)))
+            .collect();
+        let source = cluster_link::endpoint_key(&msg.sender, &json!(msg.source_device));
+        let routes = room_file_routes(
+            &link.remote_room_members_by_sibling(room_id),
+            &served,
+            &source,
+            to,
+        );
+        if targets.is_empty() && routes.is_empty() && to.is_some() {
             tracing::debug!(
-                "[room.file.v1] `to` target is not a member of room {} — dropping",
+                "[room.file.v1] `to` target is not a member of room {} here or on a sibling — dropping",
                 &room_id[..12.min(room_id.len())]
             );
             return;
         }
-
-        // Chunks and COMPLETE already paid inbound quota on the sender.
-        // Outbound `raw.len()` is the full JSON (base64 + envelope) so it
-        // burns tokens faster than inbound and used to drop the rest of a
-        // large file after the first burst — sender at 100%, receiver stuck.
-        let file_data = file_payload_bypasses_quota(mt);
-        for (peer, device) in &targets {
-            // Short-circuits for payload, so a chunk fan-out never drains the
-            // bucket the offers and revokes to this peer depend on.
-            let allowed = file_data
-                || self
-                    .state
-                    .features
-                    .gate_through_feature("room.file.v1", peer, wire_bytes);
-            if !allowed {
-                continue;
-            }
-            if !self.state.signaling.send_to_endpoint(peer, *device, raw) {
-                tracing::debug!(
-                    "[room.file.v1] {} is gone or too far behind for {:?}",
-                    &peer[..12.min(peer.len())],
-                    mt
-                );
-            }
+        let message_id = room_file_replication_id(msg, raw);
+        for (sibling, skip) in routes {
+            link.send_room_file(
+                &sibling,
+                cluster_link::RoomFileFrame {
+                    room_id: room_id.to_owned(),
+                    message_id: message_id.clone(),
+                    raw: raw.to_owned(),
+                    skip,
+                },
+            );
         }
     }
 
@@ -4686,6 +4867,12 @@ async fn main() -> anyhow::Result<()> {
                 }
             }),
         });
+        let room_files = weak.clone();
+        link.set_room_file_sink(Arc::new(move |frame| {
+            if let Some(state) = room_files.upgrade() {
+                state.deliver_replicated_room_file(frame);
+            }
+        }));
         match link
             .start(
                 local_rooms,
@@ -4982,6 +5169,11 @@ async fn main() -> anyhow::Result<()> {
     // they take the clean-close reconnect path (not a TCP reset), and give
     // the writer tasks a moment to flush it before the process exits.
     state.signaling.close_all();
+    // Close the cluster links too. A sibling that is not told keeps the link
+    // until its idle timeout, routing room frames, members and keys into it.
+    if let Some(link) = state.cluster_link.read().clone() {
+        link.shutdown();
+    }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     if let Some(ref relay) = state.relay {
         relay.shutdown();
@@ -6840,5 +7032,86 @@ mod room_members_merge_tests {
     fn with_no_siblings_the_roster_is_ours() {
         let local = snapshot(&["aa"], &["aa"], Vec::new());
         assert_eq!(merge_room_members(local.clone(), Vec::new()), local);
+    }
+}
+
+#[cfg(test)]
+mod room_file_route_tests {
+    use super::*;
+
+    fn sibling(
+        name: &str,
+        devices: &[(&str, serde_json::Value)],
+    ) -> (String, cluster_link::RoomMembersSnapshot) {
+        (
+            name.to_owned(),
+            cluster_link::RoomMembersSnapshot {
+                room_id: "r".into(),
+                members: Vec::new(),
+                chat_members: devices.iter().map(|(id, _)| (*id).to_owned()).collect(),
+                devices: devices
+                    .iter()
+                    .map(|(id, device)| json!({"identity": id, "device": device, "voice": false}))
+                    .collect(),
+            },
+        )
+    }
+
+    fn key(id: &str, device: serde_json::Value) -> String {
+        cluster_link::endpoint_key(id, &device)
+    }
+
+    /// A chunk for a member who failed over goes to the sibling that now holds
+    /// them, and to no other.
+    #[test]
+    fn a_targeted_frame_goes_only_to_the_sibling_holding_its_recipient() {
+        let siblings = vec![
+            sibling("b", &[("other", json!(1))]),
+            sibling("c", &[("bob==", json!(7))]),
+        ];
+        let routes = room_file_routes(&siblings, &[], &key("alice", json!(2)), Some("bob"));
+        assert_eq!(routes, vec![("c".to_owned(), Vec::new())]);
+    }
+
+    /// Each endpoint is served once: by this node when it holds it, then by
+    /// the first sibling that lists it. A sibling also gets the list of
+    /// endpoints already served, for any it holds as well.
+    #[test]
+    fn every_endpoint_is_served_by_one_node() {
+        let here = key("bob", json!(7));
+        let siblings = vec![
+            sibling("b", &[("bob", json!(7))]),
+            sibling("c", &[("bob", json!(7)), ("bob", json!(8))]),
+            sibling("d", &[("bob", json!(8))]),
+        ];
+        let routes = room_file_routes(
+            &siblings,
+            std::slice::from_ref(&here),
+            &key("alice", json!(2)),
+            Some("bob"),
+        );
+        assert_eq!(routes, vec![("c".to_owned(), vec![here])]);
+    }
+
+    /// An offer reaches every sibling with members, never back to the
+    /// endpoint that sent it.
+    #[test]
+    fn an_untargeted_frame_reaches_every_sibling_with_members_but_not_its_source() {
+        let source = key("alice", json!(2));
+        let siblings = vec![
+            sibling("b", &[("alice", json!(2))]),
+            sibling("c", &[("carol", serde_json::Value::Null)]),
+            sibling("d", &[("alice", json!(3))]),
+        ];
+        let routes = room_file_routes(&siblings, &[], &source, None);
+        let names: Vec<&str> = routes.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["c", "d"], "alice's other device still gets it");
+    }
+
+    #[test]
+    fn a_member_on_a_sibling_is_found_whatever_its_padding() {
+        let snapshots = vec![sibling("b", &[("bob==", json!(1))]).1];
+        assert!(snapshots_list_member(&snapshots, "bob"));
+        assert!(!snapshots_list_member(&snapshots, "mallory"));
     }
 }

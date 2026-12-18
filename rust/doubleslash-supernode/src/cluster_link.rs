@@ -47,6 +47,16 @@ const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const DIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a member re-advertises its local room subscriptions to peers.
 const SUBSCRIPTION_REFRESH: Duration = Duration::from_secs(15);
+/// How long a dialed link may hear nothing before it is given up.
+///
+/// A sibling that stops without closing (a crash, or a node from before it
+/// closed its links on shutdown) leaves the link open until this passes, and
+/// room frames, members and keys sent into it are lost meanwhile. The relay's
+/// 120 s held a failed-over member silent for two minutes. Keep-alives every
+/// [`CLUSTER_KEEPALIVE`] keep a quiet link alive; the shorter of the two
+/// sides' timeouts applies, so the dialer setting it is enough.
+const CLUSTER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const CLUSTER_KEEPALIVE: Duration = Duration::from_secs(5);
 /// Max accepted cluster frame size (defensive bound).
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
@@ -146,6 +156,43 @@ pub enum ClusterMsgKind {
     RoomMembersRoster {
         rooms: Vec<RoomMembersSnapshot>,
     },
+    /// A room file frame (`SfuFileOffer`, `SfuFileRequest`, `SfuFileRevoke`,
+    /// `SfuFileChunk`, `SfuFileComplete`) for the receiving node's own members
+    /// of the room. `raw` is the signed client message verbatim. The receiver
+    /// delivers it as the origin would, skips the endpoints named in `skip`
+    /// (already served elsewhere), and never sends it on.
+    ///
+    /// Its own kind rather than `Replicate`: a node that predates it skips an
+    /// unknown kind, where an unknown `Replicate` type is delivered as room
+    /// chat, which would hand a file chunk to everyone in the room.
+    RoomFile {
+        room_id: String,
+        message_id: String,
+        raw: String,
+        #[serde(default)]
+        skip: Vec<String>,
+    },
+}
+
+/// A room file frame from a sibling, for this node's own members.
+#[derive(Debug, Clone)]
+pub struct RoomFileFrame {
+    pub room_id: String,
+    pub message_id: String,
+    pub raw: String,
+    /// [`endpoint_key`]s of the endpoints another node already served.
+    pub skip: Vec<String>,
+}
+
+/// Most endpoints a `RoomFile` frame may name as already served.
+pub const MAX_ROOM_FILE_SKIP: usize = 256;
+/// Largest `raw` a `RoomFile` frame may carry: the client message cap.
+pub const MAX_ROOM_FILE_RAW: usize = 262_144;
+
+/// How a room endpoint is named between nodes: the identity without base64
+/// padding and the device as its JSON, as `device_roster` writes it.
+pub fn endpoint_key(identity: &str, device: &serde_json::Value) -> String {
+    format!("{}|{}", identity.trim_end_matches('='), device)
 }
 
 /// One node's own members of a room: the peers attached to that node, not the
@@ -432,6 +479,30 @@ impl LinkState {
         changed
     }
 
+    /// Forget `member` as the link that sends on `tx` knew it.
+    ///
+    /// A sibling that restarted and linked again has a newer entry by the
+    /// time its old link times out. That entry, its rooms and its members
+    /// belong to the new link and stay: removing them left the new link
+    /// unable to send anything. `None` when a newer link owns the member,
+    /// otherwise the rooms whose members went with the link.
+    fn drop_link(
+        &mut self,
+        member: &str,
+        tx: &mpsc::UnboundedSender<Vec<u8>>,
+    ) -> Option<Vec<String>> {
+        if !self
+            .peers
+            .get(member)
+            .is_some_and(|link| link.tx.same_channel(tx))
+        {
+            return None;
+        }
+        self.peers.remove(member);
+        self.remote_subs.remove(member);
+        Some(self.replace_room_members(member, Vec::new()))
+    }
+
     /// Every sibling's snapshot of `room_id`.
     fn room_members(&self, room_id: &str) -> Vec<RoomMembersSnapshot> {
         self.remote_members
@@ -476,10 +547,20 @@ pub struct ClusterLink {
     local_space_roots: RwLock<Option<LocalSpaceRootsFn>>,
     room_rotations: RwLock<Option<RoomRotationSync>>,
     room_members: RwLock<Option<RoomMembersSync>>,
+    /// Delivers a sibling's room file frame to this node's members.
+    room_files: RwLock<Option<OnRoomFileFn>>,
     /// Fired by [`ClusterLink::shutdown`] to stop all background loops.
     shutdown: Arc<Notify>,
     /// The accept-side endpoint, retained so shutdown can close it.
     server_endpoint: RwLock<Option<Endpoint>>,
+    /// Each dialed link's endpoint, by member, so shutdown closes those links
+    /// too: dropping one sends no close, and the sibling waits out its idle
+    /// timeout.
+    dial_endpoints: parking_lot::Mutex<HashMap<String, (u64, Endpoint)>>,
+    next_dial: std::sync::atomic::AtomicU64,
+    /// Set by shutdown. A dial that was connecting when the shutdown
+    /// notification fired never heard it, and checks this instead.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -487,6 +568,9 @@ pub struct RoomRotationSync {
     pub load: Arc<dyn Fn() -> Vec<RoomSecretRotation> + Send + Sync>,
     pub apply: Arc<dyn Fn(RoomSecretRotation) + Send + Sync>,
 }
+
+/// Delivers a room file frame from a sibling to this node's own members.
+pub type OnRoomFileFn = Arc<dyn Fn(RoomFileFrame) + Send + Sync>;
 
 /// How a node shares its room members with its siblings.
 #[derive(Clone)]
@@ -522,18 +606,33 @@ impl ClusterLink {
             local_space_roots: RwLock::new(None),
             room_rotations: RwLock::new(None),
             room_members: RwLock::new(None),
+            room_files: RwLock::new(None),
             shutdown: Arc::new(Notify::new()),
             server_endpoint: RwLock::new(None),
+            dial_endpoints: parking_lot::Mutex::new(HashMap::new()),
+            next_dial: std::sync::atomic::AtomicU64::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     /// Stop all background loops and close the cluster endpoint. Idempotent.
-    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests only"))]
+    ///
+    /// Called when the node stops, so siblings see it go at once instead of
+    /// at their idle timeout.
     pub fn shutdown(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.shutdown.notify_waiters();
         if let Some(ep) = self.server_endpoint.read().clone() {
             ep.close(0u32.into(), b"shutdown");
         }
+        for (_, ep) in self.dial_endpoints.lock().drain().map(|(_, dialed)| dialed) {
+            ep.close(0u32.into(), b"shutdown");
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Replicate a room message to every peer member that has local subscribers
@@ -618,6 +717,47 @@ impl ClusterLink {
     /// Every linked sibling's own members of `room_id`.
     pub fn remote_room_members(&self, room_id: &str) -> Vec<RoomMembersSnapshot> {
         self.state.read().room_members(room_id)
+    }
+
+    /// Each linked sibling's own members of `room_id`, by sibling.
+    pub fn remote_room_members_by_sibling(
+        &self,
+        room_id: &str,
+    ) -> Vec<(String, RoomMembersSnapshot)> {
+        let st = self.state.read();
+        let mut out: Vec<(String, RoomMembersSnapshot)> = st
+            .remote_members
+            .iter()
+            .filter(|(member, _)| st.peers.contains_key(*member))
+            .filter_map(|(member, rooms)| {
+                rooms
+                    .get(room_id)
+                    .map(|room| (member.clone(), room.clone()))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Set before [`ClusterLink::start`]: where siblings' room file frames go.
+    pub fn set_room_file_sink(&self, sink: OnRoomFileFn) {
+        *self.room_files.write() = Some(sink);
+    }
+
+    /// Send a room file frame to one sibling, for its own members.
+    pub fn send_room_file(&self, member: &str, frame: RoomFileFrame) {
+        let msg = ClusterMsg::signed(
+            ClusterMsgKind::RoomFile {
+                room_id: frame.room_id,
+                message_id: frame.message_id,
+                raw: frame.raw,
+                skip: frame.skip,
+            },
+            &self.identity,
+        );
+        if let Some(link) = self.state.read().peers.get(member) {
+            let _ = link.tx.send(msg.encode_frame());
+        }
     }
 
     fn room_members_roster_frame(&self) -> Option<Vec<u8>> {
@@ -846,7 +986,7 @@ impl ClusterLink {
     /// Dial a peer with exponential backoff, holding the link open until it drops.
     async fn dial_loop(self: Arc<Self>, member_id: String, addr: String) {
         let mut backoff = DIAL_BACKOFF_START;
-        loop {
+        while !self.is_stopping() {
             tokio::select! {
                 r = self.dial_once(&member_id, &addr) => match r {
                     Ok(()) => backoff = DIAL_BACKOFF_START, // closed cleanly; retry
@@ -866,10 +1006,45 @@ impl ClusterLink {
         let remote: SocketAddr = addr
             .parse()
             .map_err(|e| anyhow::anyhow!("bad cluster_addr {addr}: {e}"))?;
-        let client_cfg = build_quinn_client_config(self.identity.public_key_bytes())?;
+        let mut client_cfg = build_quinn_client_config(self.identity.public_key_bytes())?;
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(CLUSTER_IDLE_TIMEOUT.try_into()?));
+        transport.keep_alive_interval(Some(CLUSTER_KEEPALIVE));
+        client_cfg.transport_config(Arc::new(transport));
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
         endpoint.set_default_client_config(client_cfg);
+        let dial = self
+            .next_dial
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            // Checked under the lock shutdown drains, so an endpoint is
+            // either registered before the drain or never used.
+            let mut dialed = self.dial_endpoints.lock();
+            if self.is_stopping() {
+                return Ok(());
+            }
+            dialed.insert(member_id.to_string(), (dial, endpoint.clone()));
+        }
+        let result = self.dial_and_run(&endpoint, member_id, remote, addr).await;
+        {
+            let mut dialed = self.dial_endpoints.lock();
+            if dialed.get(member_id).is_some_and(|(id, _)| *id == dial) {
+                dialed.remove(member_id);
+            }
+        }
+        // Tell the sibling the link is gone rather than let it wait out its
+        // idle timeout.
+        endpoint.close(0u32.into(), b"link closed");
+        result
+    }
 
+    async fn dial_and_run(
+        &self,
+        endpoint: &Endpoint,
+        member_id: &str,
+        remote: SocketAddr,
+        addr: &str,
+    ) -> anyhow::Result<()> {
         let connecting = endpoint.connect(remote, "doubleslash")?;
         let conn = timeout(DIAL_CONNECT_TIMEOUT, connecting)
             .await
@@ -909,6 +1084,7 @@ impl ClusterLink {
         mut recv: quinn::RecvStream,
     ) -> anyhow::Result<()> {
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let own_tx = tx.clone();
         self.state.write().peers.insert(
             member_id.clone(),
             PeerLink {
@@ -1030,15 +1206,12 @@ impl ClusterLink {
 
         // Teardown.
         writer.abort();
-        let gone = {
-            let mut st = self.state.write();
-            st.peers.remove(&member_id);
-            st.remote_subs.remove(&member_id);
-            st.replace_room_members(&member_id, Vec::new())
-        };
+        let gone = self.state.write().drop_link(&member_id, &own_tx);
         // Its members are no longer known to be anywhere. If they moved, the
         // sibling they moved to reports them again.
-        self.notify_room_members_changed(&gone);
+        if let Some(gone) = gone {
+            self.notify_room_members_changed(&gone);
+        }
         debug!("Cluster link to {} closed", short(&member_id));
         read_result
     }
@@ -1173,6 +1346,29 @@ impl ClusterLink {
             ClusterMsgKind::RoomMembersRoster { rooms } => {
                 let changed = self.state.write().replace_room_members(member_id, rooms);
                 self.notify_room_members_changed(&changed);
+            }
+            ClusterMsgKind::RoomFile {
+                room_id,
+                message_id,
+                raw,
+                skip,
+            } => {
+                if raw.len() > MAX_ROOM_FILE_RAW || skip.len() > MAX_ROOM_FILE_SKIP {
+                    debug!(
+                        "cluster: oversized room file frame from {}; dropped",
+                        short(member_id)
+                    );
+                    return;
+                }
+                let Some(sink) = self.room_files.read().clone() else {
+                    return;
+                };
+                sink(RoomFileFrame {
+                    room_id,
+                    message_id,
+                    raw,
+                    skip,
+                });
             }
         }
     }
@@ -2193,6 +2389,194 @@ mod tests {
         changed.sort();
         assert_eq!(changed, vec!["call".to_owned(), "lobby".to_owned()]);
         link_b.shutdown();
+    }
+
+    /// An old link that ends after its sibling has linked again must leave
+    /// the new link's entry, rooms and members alone.
+    #[test]
+    fn an_old_link_ending_leaves_the_newer_link_alone() {
+        let mut st = LinkState::new();
+        let (old_tx, _old_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (new_tx, _new_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let link = |tx: &mpsc::UnboundedSender<Vec<u8>>| PeerLink {
+            tx: tx.clone(),
+            version: None,
+            source_hash: None,
+        };
+        st.peers.insert("b".into(), link(&old_tx));
+        st.peers.insert("b".into(), link(&new_tx));
+        st.remote_subs
+            .insert("b".into(), ["room".to_owned()].into_iter().collect());
+        assert!(st.set_room_members("b", snapshot("room", &["moved"])));
+
+        assert_eq!(st.drop_link("b", &old_tx), None);
+        assert!(st.peers.contains_key("b"));
+        assert_eq!(st.members_for_room("room"), vec!["b".to_owned()]);
+        assert_eq!(st.room_members("room").len(), 1);
+
+        assert_eq!(st.drop_link("b", &new_tx), Some(vec!["room".to_owned()]));
+        assert!(st.peers.is_empty());
+        assert!(st.members_for_room("room").is_empty());
+        assert!(st.room_members("room").is_empty());
+    }
+
+    /// A room file frame sent to a sibling reaches that sibling's sink as
+    /// sent, skip list included.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_room_file_frame_reaches_the_sibling_it_is_sent_to() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let id_a = Identity::generate();
+        let id_b = Identity::generate();
+        let (a_pub, b_pub) = (id_a.public_id(), id_b.public_id());
+        let no_repl: OnReplicateFn = Arc::new(|_| {});
+        let no_roster_rx: OnRoomRosterFn = Arc::new(|_| {});
+        let no_auth: OnPeerAuthFn = Arc::new(|_| {});
+        let no_root: OnSpaceRootFn = Arc::new(|_| {});
+        let got = Arc::new(parking_lot::Mutex::new(Vec::<RoomFileFrame>::new()));
+        let rooms: LocalRoomsFn = Arc::new(Vec::new);
+        let (link_a, link_b) = start_two_node_link(
+            &a_pub,
+            &b_pub,
+            |mem_a| {
+                ClusterLink::new(
+                    id_a.clone(),
+                    mem_a,
+                    no_repl.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                )
+            },
+            |mem_b| {
+                let link = ClusterLink::new(
+                    id_b.clone(),
+                    mem_b,
+                    no_repl.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                );
+                let got = Arc::clone(&got);
+                link.set_room_file_sink(Arc::new(move |frame| got.lock().push(frame)));
+                link
+            },
+            TestRosters {
+                rooms: rooms.clone(),
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+            TestRosters {
+                rooms,
+                roster: no_roster(),
+                roots: Arc::new(Vec::new),
+            },
+        )
+        .await;
+        for _ in 0..100 {
+            link_a.send_room_file(
+                &b_pub,
+                RoomFileFrame {
+                    room_id: "r".into(),
+                    message_id: "rf:1".into(),
+                    raw: "{\"type\":\"sfu_file_chunk\"}".into(),
+                    skip: vec!["bob|7".into()],
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !got.lock().is_empty() {
+                break;
+            }
+        }
+        let frame = got.lock().first().cloned().expect("B never got the frame");
+        assert_eq!(frame.room_id, "r");
+        assert_eq!(frame.message_id, "rf:1");
+        assert_eq!(frame.skip, vec!["bob|7".to_owned()]);
+        link_a.shutdown();
+        link_b.shutdown();
+    }
+
+    /// A node that shuts down must end its links on the sibling at once,
+    /// whether it dialed them or accepted them. A sibling left holding a dead
+    /// link routes room frames, members and keys into it until its idle
+    /// timeout: after a redeploy that silenced a failed-over member for over
+    /// a minute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_that_shuts_down_ends_the_link_on_its_sibling_at_once() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for stop_dialer in [true, false] {
+            let id_a = Identity::generate();
+            let id_b = Identity::generate();
+            let (a_pub, b_pub) = (id_a.public_id(), id_b.public_id());
+            let no_repl: OnReplicateFn = Arc::new(|_| {});
+            let no_roster_rx: OnRoomRosterFn = Arc::new(|_| {});
+            let no_auth: OnPeerAuthFn = Arc::new(|_| {});
+            let no_root: OnSpaceRootFn = Arc::new(|_| {});
+            let rooms: LocalRoomsFn = Arc::new(Vec::new);
+            let new_link = |id: &Identity| {
+                let (id, repl, roster, auth, root) = (
+                    id.clone(),
+                    no_repl.clone(),
+                    no_roster_rx.clone(),
+                    no_auth.clone(),
+                    no_root.clone(),
+                );
+                move |mem| {
+                    ClusterLink::new(
+                        id.clone(),
+                        mem,
+                        repl.clone(),
+                        roster.clone(),
+                        auth.clone(),
+                        root.clone(),
+                    )
+                }
+            };
+            let (link_a, link_b) = start_two_node_link(
+                &a_pub,
+                &b_pub,
+                new_link(&id_a),
+                new_link(&id_b),
+                TestRosters {
+                    rooms: rooms.clone(),
+                    roster: no_roster(),
+                    roots: Arc::new(Vec::new),
+                },
+                TestRosters {
+                    rooms,
+                    roster: no_roster(),
+                    roots: Arc::new(Vec::new),
+                },
+            )
+            .await;
+            let linked = |link: &ClusterLink| !link.state.read().peers.is_empty();
+            for _ in 0..100 {
+                if linked(&link_a) && linked(&link_b) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(linked(&link_a) && linked(&link_b), "the link never came up");
+
+            // The smaller id dials.
+            let a_dials = a_pub.trim_end_matches('=') < b_pub.trim_end_matches('=');
+            let (stopped, survivor) = if a_dials == stop_dialer {
+                (&link_a, &link_b)
+            } else {
+                (&link_b, &link_a)
+            };
+            stopped.shutdown();
+            for _ in 0..60 {
+                if !linked(survivor) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                !linked(survivor),
+                "the sibling still holds the link 3 s after shutdown (stop_dialer={stop_dialer})"
+            );
+            survivor.shutdown();
+        }
     }
 
     /// A member that fails over to B joins a room B had nobody in. A must
