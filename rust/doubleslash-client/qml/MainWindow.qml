@@ -572,12 +572,15 @@ ApplicationWindow {
             root.toggleVideoExpanded(peerId)
     }
 
-    // The content page to return to from Settings. There is no Chat/Settings
-    // switch any more: the title-bar logo and the avatar open Settings, and
-    // its Back button or the Peers | Rooms toggle leaves it.
+    // The content page to return to from Settings. The title-bar logo and the
+    // avatar open Settings. Peers, Rooms, or a supernode's Open Portal leaves it.
     property int lastContentNav: 0
     // The sidebar's list: 0 = Peers, 1 = Rooms. Driven by the title-bar toggle.
     property int sidebarTab: 0
+    // Where to go after the unsaved-settings prompt. A tab of -1 keeps the
+    // current list. A portal id opens that supernode's portal instead.
+    property int pendingSettingsLeaveTab: -1
+    property string pendingSettingsPortalId: ""
     onNavIndexChanged: if (navIndex !== 2) root.lastContentNav = navIndex
 
     function leaveSettings() {
@@ -585,13 +588,63 @@ ApplicationWindow {
             navIndex = root.lastContentNav
     }
 
-    /// Settings' Back button: asks to save or revert unsaved settings first.
-    function requestLeaveSettings() {
+    /// True when Settings is showing unsaved changes. Opens the prompt and
+    /// keeps whatever destination the caller stored.
+    function settingsLeaveNeedsPrompt() {
         settingsModel.refreshDirty()
-        if (settingsModel.dirty)
+        if (navIndex === 2 && settingsModel.dirty) {
             unsavedSettingsDialog.open()
-        else
+            return true
+        }
+        return false
+    }
+
+    function clearPendingSettingsLeave() {
+        root.pendingSettingsLeaveTab = -1
+        root.pendingSettingsPortalId = ""
+    }
+
+    /// Leave Settings for a sidebar list (0 = Peers, 1 = Rooms).
+    /// Unsaved settings ask to save or revert first. Cancel stays in Settings.
+    /// The title-bar Save control saves at once and does not call this.
+    function requestLeaveSettings(tab) {
+        root.pendingSettingsPortalId = ""
+        root.pendingSettingsLeaveTab = tab
+        if (root.settingsLeaveNeedsPrompt())
+            return
+        root.clearPendingSettingsLeave()
+        if (tab >= 0)
+            root.sidebarTab = tab
+        root.leaveSettings()
+    }
+
+    /// Settings › Network › Open Portal. Same prompt as leaving for Peers or Rooms.
+    function requestOpenSettingsPortal(nodeId) {
+        if (!nodeId || nodeId === "")
+            return
+        root.pendingSettingsLeaveTab = -1
+        root.pendingSettingsPortalId = nodeId
+        if (root.settingsLeaveNeedsPrompt())
+            return
+        root.clearPendingSettingsLeave()
+        if (backend)
+            backend.openNodePortal(nodeId)
+    }
+
+    /// Save or Revert confirmed the prompt. Run this before the dialog closes,
+    /// because closing drops the stored destination.
+    function completePendingSettingsLeave() {
+        var tab = root.pendingSettingsLeaveTab
+        var portalId = root.pendingSettingsPortalId
+        root.clearPendingSettingsLeave()
+        if (portalId !== "") {
+            if (backend)
+                backend.openNodePortal(portalId)
+        } else {
+            if (tab >= 0)
+                root.sidebarTab = tab
             root.leaveSettings()
+        }
     }
 
     function openSettings(tab = settingsPage.tabIdentity) {
@@ -1094,6 +1147,8 @@ ApplicationWindow {
             onActivated: (index) => {
                 if (index === 0) {
                     root.openSettings(settingsPage.tabAudio)
+                } else if (navIndex === 2) {
+                    root.requestLeaveSettings(index - 1)
                 } else {
                     root.sidebarTab = index - 1
                     root.leaveSettings()
@@ -2702,13 +2757,15 @@ ApplicationWindow {
         includeHidden: root.showHiddenRooms
     }
 
-    // Settings' Back button with unsaved settings. Cancel stays in Settings.
+    // Peers, Rooms, or Open Portal with unsaved settings. Cancel stays in Settings.
+    // Closing without Save or Revert drops the destination they had chosen.
     Dialog {
         id: unsavedSettingsDialog
         title: qsTr("Save settings?")
         modal: true
         anchors.centerIn: parent
         closePolicy: Dialog.CloseOnEscape
+        onClosed: root.clearPendingSettingsLeave()
         width: 420
         padding: Theme.spacingXl
         z: 100
@@ -2773,9 +2830,9 @@ ApplicationWindow {
                     text: qsTr("Revert")
                     danger: true
                     onClicked: {
-                        unsavedSettingsDialog.close()
                         settingsPage.revertToSaved()
-                        root.leaveSettings()
+                        root.completePendingSettingsLeave()
+                        unsavedSettingsDialog.close()
                     }
                 }
 
@@ -2783,9 +2840,9 @@ ApplicationWindow {
                     text: qsTr("Save")
                     primary: true
                     onClicked: {
-                        unsavedSettingsDialog.close()
                         settingsModel.save()
-                        root.leaveSettings()
+                        root.completePendingSettingsLeave()
+                        unsavedSettingsDialog.close()
                     }
                 }
             }
@@ -4250,7 +4307,6 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 currentIndex: settingsTab
                 onSectionActivated: (index) => settingsTab = index
-                onBackRequested: root.requestLeaveSettings()
 
                 // Polled rather than pushed: settings are written from around a
                 // hundred places, most of which save immediately and some of
@@ -4259,7 +4315,7 @@ ApplicationWindow {
                 // what is on disk instead, which cannot drift.
                 //
                 // Only while Settings is on screen — this drives the title-bar
-                // Save button and the Back prompt.
+                // Save button and the prompt for Peers, Rooms, and Open Portal.
                 Timer {
                     interval: 300
                     repeat: true
@@ -4623,6 +4679,7 @@ ApplicationWindow {
                 onHostSupernodeRequested: function(nodeId, nodeName) {
                     hostSupernodeWizard.openFor(nodeId, nodeName)
                 }
+                onOpenPortalRequested: (nodeId) => root.requestOpenSettingsPortal(nodeId)
                 anchors.fill: parent
                 visible: navIndex === 2
                 settings: settingsModel

@@ -16,6 +16,9 @@ Item {
     // node's id and name to add a server to that supernode's cluster.
     signal hostSupernodeRequested(string nodeId, string nodeName)
     signal importSupernodeRequested()
+    /// Settings › Network › Open Portal. MainWindow asks before leaving when
+    /// settings are unsaved.
+    signal openPortalRequested(string nodeId)
     property int currentTab: 0
 
     // The Rooms sidebar's node list, handed in by MainWindow. Reused rather
@@ -3100,7 +3103,7 @@ Item {
                                 SettingsIcon {
                                     tip: "Open Portal"
                                     icon.source: Icons.resolve("qrc:/qt/qml/DoubleSlash/Client/icons/globe.svg")
-                                    onClicked: if (backend) backend.openNodePortal(nodeRow.node_id)
+                                    onClicked: root.openPortalRequested(nodeRow.node_id)
                                 }
 
                                 SettingsIcon {
