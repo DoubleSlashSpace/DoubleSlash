@@ -1009,6 +1009,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A room-alert notification tapped before the room list was loaded. */
     private var pendingAlertRoomId: String? = null
 
+    /**
+     * The room an accepted room link named, with the node that hosts it,
+     * until `room.list` lists it and it can be opened.
+     */
+    private var pendingInviteRoom: Pair<String, String>? = null
+
     /** The supernode that delivered [pendingAlertRoomId], when the tap named one. */
     private var pendingAlertSupernodeId: String = ""
 
@@ -1497,6 +1503,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun resetUiToLocked() {
         pendingVoiceJoin = null
+        pendingInviteRoom = null
         IncomingCallNotifier.cancel(getApplication())
         RoomMessageNotifier.cancelAll(getApplication())
         CameraCapture.stop()
@@ -2029,6 +2036,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Each node row draws its avatar.
         refreshAvatars(nodes.map { it.peerId.ifBlank { it.nodeId } })
         openPendingAlertRoom()
+        openPendingInviteRoom()
+    }
+
+    /**
+     * Enter the room an accepted room link named, once it is listed.
+     *
+     * Opening a room subscribes to its text and does not join its voice, as
+     * accepting a room invite should. A link opened while the app is running
+     * used to save the room and leave the Peers screen in front.
+     */
+    private fun openPendingInviteRoom() {
+        val (roomId, node) = pendingInviteRoom ?: return
+        val screen = _state.value.screen
+        if (screen is Screen.Unlock || screen is Screen.Terms) return
+        val room = roomForAlert(_state.value.rooms, roomId, node) ?: return
+        pendingInviteRoom = null
+        selectTab(HomeTab.ROOMS)
+        if ((screen as? Screen.RoomChat)?.room?.key != room.key) openRoom(room)
     }
 
     // ── Chat ──────────────────────────────────────────────────────────────
@@ -3274,7 +3299,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             // `room_list`: a supernode listed its rooms, now saved by the core.
-            "room_created", "room_invite_ready", "room_list" -> refreshRooms()
+            "room_created", "room_list" -> refreshRooms()
+
+            // An accepted room link is ready: enter that room, as the desktop
+            // does, once `room.list` has it.
+            "room_invite_ready" -> {
+                val roomId = event.stringOrEmpty("room_id")
+                if (roomId.isNotEmpty()) {
+                    pendingInviteRoom = roomId to event.stringOrEmpty("supernode_id")
+                }
+                refreshRooms()
+            }
 
             // A node named its siblings. The session already stored the roster,
             // so `room.list` will group it. Union it into the open room first:

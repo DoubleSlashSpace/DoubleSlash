@@ -211,8 +211,10 @@ Direct 1:1 voice is proven. Distinct-identity desktop/phone chat passed
 
 3. **A room invite opened while the app is running.** On 2026-12-16 a
    `doubleslash://room#…` link sent to the running Pixel 11 saved the room
-   (22:09:23) but the app stayed on the Peers screen. It should open the
-   room, as it does when the link starts the app.
+   (22:09:23) but the app stayed on the Peers screen. The app only refreshed
+   its room list on `room_invite_ready`; it now opens that room on the Rooms
+   tab once listed. Still to do: check it on the phone, with the app running
+   and from a cold start.
 
 The first two steps are scripted in [acceptance §2](docs/ACCEPTANCE.md#2-android-private-room-voice-and-the-background).
 
